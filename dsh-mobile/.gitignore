@@ -1,14 +1,49 @@
 # 构建产物与本地环境
 .gradle/
+.kotlin/
 build/
 app/build/
-local.properties
+*/build/
+.cxx/
+.externalNativeBuild/
+out/
+bin/
 *.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.idsig
+*.hprof
+*.log
+*.tmp
+__pycache__/
 
-# IDE
+# 敏感文件与密钥配置（保留仓库自带调试用 dsh-mobile.keystore）
+local.properties
+keystore.properties
+signing.properties
+secrets.properties
+.env
+.env.*
+*.keystore
+!dsh-mobile.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*.gpg
+*.asc
+*.kdbx
+.credentials
+.credentials.yaml
+
+# IDE 与系统文件
 .idea/
 *.iml
-.cxx/
+.DS_Store
+Thumbs.db
 
 # harness 覆盖层里随包发布的 lib/ 是"待覆盖到容器"的发布产物，必须入库；
 # 根 .gitignore 的 `lib/` 会把它当构建输出忽略掉（那样 CI 构建的 APK 就没有补丁代码）。

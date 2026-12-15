@@ -6,7 +6,7 @@ Workspace-wide rules (political topics, no unrequested changes, reuse before wri
 
 ## Scope & reuse
 
-- `/home/dsh/test/dsh-mobile/` is the working directory for this repository.
+- Working directory is strictly restricted to `/home/dsh/test/dsh-mobile/`. Do not modify, create, or delete any files outside this project directory unless explicitly requested.
 - Reuse existing helpers in `dsh-mobile/` or upstream `packages/` before writing new implementations.
 - Only read [docs/architecture.md](docs/architecture.md) and [docs/defensive-patterns/README.md](docs/defensive-patterns/README.md) when modifying `packages/`.
 
