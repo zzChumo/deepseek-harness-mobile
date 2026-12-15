@@ -376,6 +376,8 @@ public final class ChrootRunner {
         File nsswitchFile = new File(etcDir, "nsswitch.conf");
         File resolvFile = new File(etcDir, "resolv.conf");
         File gaiFile = new File(etcDir, "gai.conf");
+        File credsFile = new File(homeDir, ".dsh/.credentials.yaml");
+        File gnupgDir = new File(homeDir, ".gnupg");
         File tmpDir = ProotRunner.tmpDir(ctx);
 
         boolean rootOk = hasMode(rootfs, 0755);
@@ -391,10 +393,13 @@ public final class ChrootRunner {
                 && !Files.isSymbolicLink(resolvFile.toPath())
                 && hasMode(resolvFile, 0644);
         boolean gaiOk = hasMode(gaiFile, 0644) && BootstrapInstaller.hasIpv4FirstGaiConf(gaiFile);
+        boolean credsOk = !credsFile.exists() || hasOwnerAndMode(credsFile, uid, 0600);
+        boolean gnupgOk = !gnupgDir.isDirectory() || hasOwnerAndMode(gnupgDir, uid, 0700);
         boolean tmpOk = hasMode(tmpDir, 01777);
         boolean homeReady = hasOwnerAndMode(homeDir, uid, 02755);
         if (rootOk && homeParentOk && optOk && etcOk && runOk && profileDOk
-                && hostsOk && nsswitchOk && resolvOk && gaiOk && tmpOk && homeReady) {
+                && hostsOk && nsswitchOk && resolvOk && gaiOk
+                && credsOk && gnupgOk && tmpOk && homeReady) {
             return;
         }
 
@@ -410,6 +415,8 @@ public final class ChrootRunner {
         String qNsswitch = shQuote(nsswitchFile.getAbsolutePath());
         String qResolv = shQuote(resolvFile.getAbsolutePath());
         String qGai = shQuote(gaiFile.getAbsolutePath());
+        String qCreds = shQuote(credsFile.getAbsolutePath());
+        String qGnupg = shQuote(gnupgDir.getAbsolutePath());
         String qTmp = shQuote(tmpDir.getAbsolutePath());
 
         if (!rootOk) {
@@ -468,17 +475,31 @@ public final class ChrootRunner {
             sb.append("mkdir -p \"$H\" 2>/dev/null || true\n");
             sb.append("chown ").append(uid).append(':').append(uid).append(" \"$H\" 2>/dev/null || true\n");
             sb.append("chmod 2755 \"$H\" 2>/dev/null || true\n");
+            // 仅把先前 root(uid 0) 遗留文件的属主改回 App UID，绝不放宽既有 0600 敏感文件权限；
+            // 仅对非隐藏工作区子目录设置 setgid（跳过 sd/shared 与所有 .* 隐藏配置目录）。
             sb.append("for entry in \"$H\"/* \"$H\"/.[!.]* \"$H\"/..?*; do\n");
             sb.append("  [ -e \"$entry\" ] || continue\n");
             sb.append("  [ -L \"$entry\" ] && continue\n");
             sb.append("  base=\"${entry##*/}\"\n");
-            sb.append("  case \"$base\" in sd|shared|.ssh) continue ;; esac\n");
-            sb.append("  chgrp -R ").append(uid).append(" \"$entry\" 2>/dev/null || true\n");
-            sb.append("  chmod -R g+rwX \"$entry\" 2>/dev/null || true\n");
+            sb.append("  case \"$base\" in sd|shared|.ssh|.gnupg) continue ;; esac\n");
+            sb.append("  find \"$entry\" -xdev -uid 0 -exec chown -h ").append(uid).append(':').append(uid).append(" {} \\; 2>/dev/null || true\n");
+            sb.append("  case \"$base\" in .* ) continue ;; esac\n");
             sb.append("  if [ -d \"$entry\" ]; then\n");
-            sb.append("    find \"$entry\" -xdev -type d -exec chmod g+s {} \\; 2>/dev/null || find \"$entry\" -type d -exec chmod g+s {} \\; 2>/dev/null || true\n");
+            sb.append("    find \"$entry\" -xdev -type d -exec chgrp ").append(uid).append(" {} \\; -exec chmod g+s {} \\; 2>/dev/null || true\n");
             sb.append("  fi\n");
             sb.append("done\n");
+        }
+        // 严格恢复敏感凭据与 GPG 目录的仅属主权限（含自愈旧版 g+rwX 放宽过的文件）
+        if (!credsOk) {
+            sb.append("[ -f ").append(qCreds).append(" ] && chown ").append(uid).append(':').append(uid).append(' ').append(qCreds).append(" 2>/dev/null || true\n");
+            sb.append("[ -f ").append(qCreds).append(" ] && chmod 0600 ").append(qCreds).append(" 2>/dev/null || true\n");
+        }
+        if (!gnupgOk) {
+            sb.append("if [ -d ").append(qGnupg).append(" ]; then\n");
+            sb.append("  chown -R ").append(uid).append(':').append(uid).append(' ').append(qGnupg).append(" 2>/dev/null || true\n");
+            sb.append("  chmod -R go-rwx ").append(qGnupg).append(" 2>/dev/null || true\n");
+            sb.append("  find ").append(qGnupg).append(" -xdev -type d -exec chmod 0700 {} \\; 2>/dev/null || chmod 0700 ").append(qGnupg).append(" 2>/dev/null || true\n");
+            sb.append("fi\n");
         }
         runRootShell(env, sb.toString(), 15_000L);
     }
