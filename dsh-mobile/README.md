@@ -6,7 +6,7 @@
 
 - **chroot 优先 + proot 自动回退**：启动与安装期自动按 `su -M`（KernelSU / Magisk / APatch mount-master）→ `su` → 无密码 `sudo -n` 顺序探测 root 与 `chroot` 能力；具备权限时通过 `unshare -m` + `--make-rslave` 建立私有挂载命名空间运行真 `chroot`（绑定 `/dev`、`/dev/pts`、`/dev/shm`、`/proc`、`/sys`、`/tmp`），消除 proot 的系统调用兼容与性能损耗；无 root 时自动回退 `proot`
 - **内置 Ubuntu 容器**：运行完整 Ubuntu 22.04 (aarch64) rootfs 与 Node.js 24.9+，首启联网下载（rootfs + Node.js + dsh），默认走国内镜像（rootfs/Node/Termux/apt 用中科大源，npm 用 npmmirror）；安装阶段自动配置 `APT::Sandbox::User "root"` 与 `/etc/hosts` 适配 Android 内核网络限制
-- **干净工作目录**：dsh 的 HOME 与 cwd 是容器内独立的 `/home/dsh`（不用 `/root`，避免安装残留与 npm 缓存污染工作区）；chroot 模式下自动将 `/opt/node` 与 `/home/dsh` 属主同步回 App UID，保证宿主机文件操作与补丁写入不发生权限冲突
+- **干净工作目录**：dsh 的 HOME 与 cwd 是容器内独立的 `/home/dsh`（不用 `/root`，避免安装残留与 npm 缓存污染工作区）；chroot 模式下动态将容器内 `dsh` 用户 UID/GID 对齐到当前 App UID，并通过 `/home/dsh` setgid（`2755`）与 `umask 0002` 及 `/opt/node` 属主同步，保证 SSH 用户 `dsh`、root 进程与宿主机 App 侧读写均不发生权限冲突
 - **SD 卡目录映射**：外置 SD 卡 bind 到容器 `/mnt/sd` 和工作目录内 `/home/dsh/sd`；`/sdcard/dsh-shared` 兜底映射到 `/mnt/shared` 与 `/home/dsh/shared`，方便传入/传出文件
 - **Material 3 原生管理界面**：`MainActivity`（启动加载页）与 `SettingsActivity`（主管理页）采用标准 Material 3 控件与 **Material You** 动态取色（Android 12+ 自动跟随壁纸取色，Android 8–11 回退默认主题色）；服务就绪后自动从启动页跳转至设置页，集中管理运行模式探测、SD 映射、端口、服务启停/重启、SSH、后台保活、镜像源、运行/安装日志与容器重置
 - **内置容器终端与文件管理器**：原生 `TerminalActivity` 与 `FileManagerActivity` 可直接在容器 `/home/dsh` 下执行命令或导入导出文件

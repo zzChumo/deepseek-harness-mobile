@@ -15,7 +15,7 @@
 
 - **chroot 优先 + proot 自动回退**：启动与安装期按 `su -M`（KernelSU / Magisk / APatch mount-master）→ `su` → 无密码 `sudo -n` 顺序探测；具备 root 时通过 `unshare -m` + `--make-rslave` 私有挂载命名空间运行真 `chroot`，消除 proot 的系统调用限制与开销；无 root 时自动回退 `proot`
 - **内置 Ubuntu 容器**：完整 Ubuntu 22.04 (aarch64) rootfs + Node.js 24.9+，默认走国内镜像（中科大源 / npmmirror），并自动配置 `APT::Sandbox::User "root"` 与 `/etc/hosts`
-- **干净工作目录**：dsh 的 HOME 与 cwd 为容器内 `/home/dsh`，chroot 模式下自动同步 `/opt/node` 与 `/home/dsh` 属主回 App UID
+- **干净工作目录**：dsh 的 HOME 与 cwd 为容器内 `/home/dsh`，chroot 模式下动态将 `dsh` UID/GID 对齐至当前 App UID，并配合 `/home/dsh` setgid 与 `umask 0002` 保障容器与 App 侧共享读写
 - **SD 卡目录映射**：外置 SD 卡 bind 到 `/mnt/sd` 与 `/home/dsh/sd`；`/sdcard/dsh-shared` 兜底映射到 `/mnt/shared` 与 `/home/dsh/shared`
 - **Material 3 + Material You 原生界面**：`MainActivity`（启动页）与 `SettingsActivity`（主界面）采用标准 Material 3 控件与壁纸动态取色（Android 12+），提供运行模式探测/展示、服务启停与重启、日志查看、端口/镜像配置与容器重置
 - **原生终端与文件管理器**：内置 `TerminalActivity` 与 `FileManagerActivity`，不依赖 Web UI 即可操作容器与传输文件

@@ -206,10 +206,10 @@ public final class BootstrapInstaller {
         download(nodeUrl, nodeTar, 45, 65);
         checkCancelled();
         stage("解压 Node.js 24", 66);
-        ProotRunner.deletePath(ctx, new File(rootfs, "opt/node"));
-        //noinspection ResultOfMethodCallIgnored
-        new File(rootfs, "opt/node").mkdirs();
-        extractTar(nodeTar, new File(rootfs, "opt/node"), false, 1);
+        File nodeDir = new File(rootfs, "opt/node");
+        ProotRunner.deletePath(ctx, nodeDir);
+        mkdirsWithMode(nodeDir, rootfs, 0755);
+        extractTar(nodeTar, nodeDir, false, 1);
         log("Node.js 24 就绪");
     }
 
@@ -243,8 +243,7 @@ public final class BootstrapInstaller {
                 checkCancelled();
                 stage("解压 rootfs", 26);
                 deleteRecursively(rootfs);
-                //noinspection ResultOfMethodCallIgnored
-                rootfs.mkdirs();
+                mkdirsWithMode(rootfs, rootfs, 0755);
                 extractTar(rootfsTar, rootfs, true, 0);
                 log("rootfs 解压完成");
             } else {
@@ -507,41 +506,41 @@ public final class BootstrapInstaller {
 
     private void writeContainerConfig(File rootfs) throws IOException {
         File etc = new File(rootfs, "etc");
-        //noinspection ResultOfMethodCallIgnored
-        etc.mkdirs();
+        mkdirsWithMode(etc, rootfs, 0755);
         File resolv = new File(etc, "resolv.conf");
         String dns = "nameserver 223.5.5.5\nnameserver 8.8.8.8\n";
         Files.write(resolv.toPath(), dns.getBytes(StandardCharsets.UTF_8));
+        chmodPath(resolv, 0644);
         // apt 源（arm64 ports，中科大镜像），供安装 node-pty 编译工具链。
         // 必须用 http 而非 https：全新 ubuntu-base rootfs 里还没有 CA 证书，
         // https 握手直接失败（certificate is NOT trusted）→ 索引拉不到 →
         // 连 ca-certificates 自己都装不上（鸡生蛋）。apt 完整性靠 InRelease
         // 签名校验，http 是 Ubuntu 镜像的标准用法。
         File sources = new File(etc, "apt");
-        //noinspection ResultOfMethodCallIgnored
-        sources.mkdirs();
+        mkdirsWithMode(sources, rootfs, 0755);
         String list = "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy main restricted universe multiverse\n"
                 + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-updates main restricted universe multiverse\n"
                 + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-security main restricted universe multiverse\n";
-        Files.write(new File(sources, "sources.list").toPath(), list.getBytes(StandardCharsets.UTF_8));
+        File sourcesList = new File(sources, "sources.list");
+        Files.write(sourcesList.toPath(), list.getBytes(StandardCharsets.UTF_8));
+        chmodPath(sourcesList, 0644);
         // chroot 模式下 apt 默认降权到 _apt 用户，Android 内核 CONFIG_ANDROID_PARANOID_NETWORK
         // 会拒绝非 root / 非 aid_inet 用户的 socket/DNS，导致 apt update 报 Temporary failure resolving
         File aptConfD = new File(sources, "apt.conf.d");
-        //noinspection ResultOfMethodCallIgnored
-        aptConfD.mkdirs();
-        Files.write(new File(aptConfD, "99dsh-no-sandbox").toPath(),
+        mkdirsWithMode(aptConfD, rootfs, 0755);
+        File noSandbox = new File(aptConfD, "99dsh-no-sandbox");
+        Files.write(noSandbox.toPath(),
                 "APT::Sandbox::User \"root\";\n".getBytes(StandardCharsets.UTF_8));
+        chmodPath(noSandbox, 0644);
         File hosts = new File(etc, "hosts");
         if (!hosts.isFile()) {
             Files.write(hosts.toPath(),
                     "127.0.0.1 localhost\n::1 localhost\n".getBytes(StandardCharsets.UTF_8));
         }
-        //noinspection ResultOfMethodCallIgnored
-        new File(rootfs, "mnt/sd").mkdirs();
-        //noinspection ResultOfMethodCallIgnored
-        new File(rootfs, "mnt/shared").mkdirs();
-        //noinspection ResultOfMethodCallIgnored
-        new File(rootfs, "root").mkdirs();
+        chmodPath(hosts, 0644);
+        mkdirsWithMode(new File(rootfs, "mnt/sd"), rootfs, 0755);
+        mkdirsWithMode(new File(rootfs, "mnt/shared"), rootfs, 0755);
+        mkdirsWithMode(new File(rootfs, "root"), rootfs, 0700);
         log("已写入 resolv.conf、apt 源与挂载点");
     }
 
@@ -776,6 +775,8 @@ public final class BootstrapInstaller {
      * @param stripComps 剥掉的顶层目录层数
      */
     private void extractTar(File archive, File dest, boolean gz, int stripComps) throws IOException {
+        mkdirsWithMode(dest, dest, 0755);
+        chmodPath(dest, 0755);
         byte[] buf = new byte[IO_BUFFER_SIZE];
         try (InputStream fis = new BufferedInputStream(new FileInputStream(archive));
              InputStream cis = gz ? new GzipCompressorInputStream(fis) : new XZCompressorInputStream(fis);
@@ -787,13 +788,12 @@ public final class BootstrapInstaller {
                 if (rel == null || rel.contains("..")) continue;
                 File out = new File(dest, rel);
                 if (e.isDirectory()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    out.mkdirs();
+                    mkdirsWithMode(out, dest, 0755);
+                    chmodPath(out, resolveTarMode(e.getMode(), true));
                 } else if (e.isSymbolicLink()) {
                     String target = e.getLinkName();
                     File parent = out.getParentFile();
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
+                    mkdirsWithMode(parent, dest, 0755);
                     // 用相对路径文本文件无法保留符号链接语义，直接创建符号链接
                     //noinspection ResultOfMethodCallIgnored
                     out.delete();
@@ -805,8 +805,7 @@ public final class BootstrapInstaller {
                     }
                 } else if (e.isLink()) {
                     File parent = out.getParentFile();
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
+                    mkdirsWithMode(parent, dest, 0755);
                     File src = new File(dest, e.getLinkName());
                     //noinspection ResultOfMethodCallIgnored
                     out.delete();
@@ -817,14 +816,62 @@ public final class BootstrapInstaller {
                     }
                 } else {
                     File parent = out.getParentFile();
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
+                    mkdirsWithMode(parent, dest, 0755);
                     copyStream(tar, out, buf);
-                    if ((e.getMode() & 0100) != 0) {
-                        //noinspection ResultOfMethodCallIgnored
-                        out.setExecutable(true, true);
-                    }
+                    chmodPath(out, resolveTarMode(e.getMode(), false));
                 }
+            }
+        }
+    }
+
+    /**
+     * 从 tar 条目计算实际落盘权限，彻底摆脱 App 默认 umask 0077：
+     * 目录默认 0755 并保留 sticky（如 /tmp 1777）与私密目录（如 /root 0700），
+     * 同时保证属主 rwx 避免解压期只读目录阻塞子条目；
+     * 普通文件保留 tar 模式（可执行 0755、普通 0644、/etc/shadow 等敏感文件 0640/0600）。
+     */
+    static int resolveTarMode(int tarMode, boolean isDir) {
+        if (isDir) {
+            int mode = tarMode & 01777;
+            if (mode == 0) mode = 0755;
+            return mode | 0700;
+        }
+        int mode = tarMode & 0777;
+        return mode == 0 ? 0644 : mode;
+    }
+
+    /** 逐级创建缺失目录并显式 chmod，避免 App umask 0077 产生 0700 中间目录。 */
+    static void mkdirsWithMode(File dir, File stopAt, int mode) {
+        if (dir == null || dir.isDirectory()) return;
+        if (stopAt != null && dir.equals(stopAt)) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            chmodPath(dir, mode);
+            return;
+        }
+        File parent = dir.getParentFile();
+        if (parent != null && !parent.isDirectory()) {
+            mkdirsWithMode(parent, stopAt, mode);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        if (dir.mkdir() || dir.isDirectory()) {
+            chmodPath(dir, mode);
+        }
+    }
+
+    /** 直接调用 POSIX chmod 绕过进程 umask；仅在不可用时退回 File 权限 API。 */
+    static void chmodPath(File f, int mode) {
+        if (f == null || !f.exists()) return;
+        try {
+            android.system.Os.chmod(f.getAbsolutePath(), mode);
+        } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
+            f.setReadable((mode & 0444) != 0, (mode & 0044) == 0);
+            //noinspection ResultOfMethodCallIgnored
+            f.setWritable((mode & 0222) != 0, (mode & 0022) == 0);
+            if ((mode & 0111) != 0) {
+                //noinspection ResultOfMethodCallIgnored
+                f.setExecutable(true, (mode & 0011) == 0);
             }
         }
     }

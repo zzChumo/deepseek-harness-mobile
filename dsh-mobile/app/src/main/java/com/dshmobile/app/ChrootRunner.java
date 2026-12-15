@@ -118,9 +118,9 @@ public final class ChrootRunner {
                     + "\n"
                     + "CHROOT_ENV=\"PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
                     + "if [ -n \"$BB\" ] && \"$BB\" --list 2>/dev/null | grep -qx chroot; then\n"
-                    + "  exec \"$BB\" chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "  exec \"$BB\" chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
                     + "else\n"
-                    + "  exec chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "  exec chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
                     + "fi\n";
 
     private ChrootRunner() {
@@ -319,19 +319,107 @@ public final class ChrootRunner {
     }
 
     /**
-     * 把 Java 侧会直接改写的目录（opt/node 与 home/dsh）属主同步回 App UID：
-     * 容器内 root 进程读写不受影响，同时避免 HarnessOverlay / ensureNode24 /
-     * FileManagerActivity 以 App UID 写入时遇到 EACCES。
+     * 把 Java 侧会直接改写的 /opt/node 属主同步回 App UID（npm / node-gyp / overlay 变更后调用）：
+     * 避免 HarnessOverlay / ensureNode24 以 App UID 写入时遇到 EACCES；
+     * /home/dsh 改由 {@link #ensureWorkspacePerms} 借 setgid + umask 0002 共享，不再在此全量 chown -R。
      */
     public static void fixAppOwnedDirs(Context ctx, RootDetector.RootEnv env) {
         if (env == null || !env.isChroot()) return;
         int uid = android.os.Process.myUid();
         File rootfs = ProotRunner.rootfsDir(ctx);
         String nodeDir = shQuote(new File(rootfs, "opt/node").getAbsolutePath());
-        String homeDir = shQuote(new File(rootfs, "home/dsh").getAbsolutePath());
-        String script = "[ -d " + nodeDir + " ] && chown -R " + uid + ":" + uid + " " + nodeDir + " 2>/dev/null || true\n"
-                + "[ -d " + homeDir + " ] && chown -R " + uid + ":" + uid + " " + homeDir + " 2>/dev/null || true\n";
+        String script = "if [ -d " + nodeDir + " ]; then\n"
+                + "  chown -R " + uid + ":" + uid + " " + nodeDir + " 2>/dev/null || true\n"
+                + "  chmod 2755 " + nodeDir + " 2>/dev/null || true\n"
+                + "fi\n";
         runRootShell(env, script, 15_000L);
+    }
+
+    /**
+     * 确保 chroot 关键目录权限与 /home/dsh setgid 就绪（已就绪时通过 Os.stat O(1) 直接返回，
+     * 不触发 su 进程或全量 chown -R）。
+     *
+     * <p>/home/dsh 设为 {@code AppUid:AppUid} + {@code 2755}（不设 g+w 以满足 OpenSSH
+     * StrictModes，同时通过 setgid + root 侧 umask 0002 让 root 新建的子目录与文件自动继承
+     * 组 AppUid 并带 g+rwX，使 SSH 用户 dsh 与 App 侧均可直接编辑）。
+     */
+    public static void ensureWorkspacePerms(Context ctx, RootDetector.RootEnv env) {
+        if (env == null || !env.isChroot()) return;
+        int uid = android.os.Process.myUid();
+        File rootfs = ProotRunner.rootfsDir(ctx);
+        File homeParent = new File(rootfs, "home");
+        File homeDir = new File(homeParent, "dsh");
+        File optDir = new File(rootfs, "opt");
+        File tmpDir = ProotRunner.tmpDir(ctx);
+
+        boolean rootOk = hasMode(rootfs, 0755);
+        boolean homeParentOk = hasMode(homeParent, 0755);
+        boolean optOk = !optDir.exists() || hasMode(optDir, 0755);
+        boolean tmpOk = hasMode(tmpDir, 01777);
+        boolean homeReady = hasOwnerAndMode(homeDir, uid, 02755);
+        if (rootOk && homeParentOk && optOk && tmpOk && homeReady) {
+            return;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        String qRoot = shQuote(rootfs.getAbsolutePath());
+        String qHomeParent = shQuote(homeParent.getAbsolutePath());
+        String qHome = shQuote(homeDir.getAbsolutePath());
+        String qOpt = shQuote(optDir.getAbsolutePath());
+        String qTmp = shQuote(tmpDir.getAbsolutePath());
+
+        if (!rootOk) {
+            sb.append("[ -d ").append(qRoot).append(" ] && chmod 0755 ").append(qRoot).append(" 2>/dev/null || true\n");
+        }
+        if (!homeParentOk) {
+            sb.append("mkdir -p ").append(qHomeParent).append(" 2>/dev/null || true\n");
+            sb.append("chmod 0755 ").append(qHomeParent).append(" 2>/dev/null || true\n");
+        }
+        if (!optOk) {
+            sb.append("chmod 0755 ").append(qOpt).append(" 2>/dev/null || true\n");
+        }
+        if (!tmpOk) {
+            sb.append("mkdir -p ").append(qTmp).append(" 2>/dev/null || true\n");
+            sb.append("chmod 1777 ").append(qTmp).append(" 2>/dev/null || true\n");
+        }
+        if (!homeReady) {
+            sb.append("H=").append(qHome).append('\n');
+            sb.append("mkdir -p \"$H\" 2>/dev/null || true\n");
+            sb.append("chown ").append(uid).append(':').append(uid).append(" \"$H\" 2>/dev/null || true\n");
+            sb.append("chmod 2755 \"$H\" 2>/dev/null || true\n");
+            sb.append("for entry in \"$H\"/* \"$H\"/.[!.]* \"$H\"/..?*; do\n");
+            sb.append("  [ -e \"$entry\" ] || continue\n");
+            sb.append("  [ -L \"$entry\" ] && continue\n");
+            sb.append("  base=\"${entry##*/}\"\n");
+            sb.append("  case \"$base\" in sd|shared|.ssh) continue ;; esac\n");
+            sb.append("  chgrp -R ").append(uid).append(" \"$entry\" 2>/dev/null || true\n");
+            sb.append("  chmod -R g+rwX \"$entry\" 2>/dev/null || true\n");
+            sb.append("  if [ -d \"$entry\" ]; then\n");
+            sb.append("    find \"$entry\" -xdev -type d -exec chmod g+s {} \\; 2>/dev/null || find \"$entry\" -type d -exec chmod g+s {} \\; 2>/dev/null || true\n");
+            sb.append("  fi\n");
+            sb.append("done\n");
+        }
+        runRootShell(env, sb.toString(), 15_000L);
+    }
+
+    private static boolean hasMode(File f, int expectedMode) {
+        if (!f.exists()) return false;
+        try {
+            android.system.StructStat st = android.system.Os.stat(f.getAbsolutePath());
+            return (st.st_mode & 07777) == expectedMode;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean hasOwnerAndMode(File f, int uid, int expectedMode) {
+        if (!f.exists()) return false;
+        try {
+            android.system.StructStat st = android.system.Os.stat(f.getAbsolutePath());
+            return st.st_uid == uid && st.st_gid == uid && (st.st_mode & 07777) == expectedMode;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

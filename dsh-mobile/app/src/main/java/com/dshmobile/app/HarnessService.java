@@ -97,6 +97,7 @@ public class HarnessService extends Service {
             File log = new File(ProotRunner.baseDir(this), "dsh-web.log");
             RootDetector.RootEnv env = RootDetector.get();
             appendServiceLog(log, "runtime", env.summary());
+            ProotRunner.ensureChrootWorkspacePerms(this);
             // 启动前自检 node-pty：pty.node 缺失时 dsh web 必崩（plugin tree
             // failed to load），先就地修复再启动，避免无意义的崩溃-重启循环
             if (NodePtyFixer.needsFix(ProotRunner.rootfsDir(this))) {

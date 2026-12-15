@@ -60,7 +60,9 @@ public final class ProotRunner {
     public static File tmpDir(Context ctx) {
         File d = new File(baseDir(ctx), "tmp");
         //noinspection ResultOfMethodCallIgnored
-        d.mkdirs();
+        if (d.mkdirs() || d.isDirectory()) {
+            BootstrapInstaller.chmodPath(d, 01777);
+        }
         return d;
     }
 
@@ -80,9 +82,9 @@ public final class ProotRunner {
      * 打开工作区选择器只能看到 sd/ 与 shared/ 两个 purposeful 的入口。
      */
     public static File homeDir(Context ctx) {
-        File d = new File(rootfsDir(ctx), "home/dsh");
-        //noinspection ResultOfMethodCallIgnored
-        d.mkdirs();
+        File rootfs = rootfsDir(ctx);
+        File d = new File(rootfs, "home/dsh");
+        BootstrapInstaller.mkdirsWithMode(d, rootfs, 0755);
         return d;
     }
 
@@ -221,11 +223,19 @@ public final class ProotRunner {
         }
     }
 
-    /** chroot 模式下将 opt/node 与 home/dsh 属主同步回 App UID，便于 Java 侧写入。 */
+    /** chroot 模式下将 opt/node 属主同步回 App UID，便于 Java 侧写入。 */
     public static void fixAppOwnedDirs(Context ctx) {
         RootDetector.RootEnv env = RootDetector.get();
         if (env.isChroot()) {
             ChrootRunner.fixAppOwnedDirs(ctx, env);
+        }
+    }
+
+    /** chroot 模式下确保 rootfs 关键目录与 /home/dsh setgid 权限就绪（proot 下无操作）。 */
+    public static void ensureChrootWorkspacePerms(Context ctx) {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot()) {
+            ChrootRunner.ensureWorkspacePerms(ctx, env);
         }
     }
 
@@ -276,22 +286,59 @@ public final class ProotRunner {
      */
     public static Process startSshd(Context ctx, int port, File logFile) throws IOException {
         String pw = Prefs.of(ctx).getSshPassword();
+        boolean chroot = isChrootMode();
         List<String> inner = new ArrayList<>();
         inner.add("/bin/sh");
         inner.add("-c");
         // 普通用户 dsh（home=/home/dsh）：root 登录 shell 的 PATH 不带 node/npm，
         // 日常操作应用 dsh 用户；/etc/profile.d 给所有登录 shell 补 node 路径。
-        // chroot 下需确保 /run/sshd 与 host keys 属主权限，并把 dsh 加入 aid_inet(3003) 组。
+        // chroot 下需确保 /run/sshd 与 host keys 属主权限，动态将 dsh 的 UID/GID
+        // 同步为当前 App UID（与 /home/dsh、/opt/node 属主一致且不硬编码设备 UID），
+        // 并把 dsh 加入 aid_inet(3003) 组。
+        String userSync;
+        if (chroot) {
+            int appUid = android.os.Process.myUid();
+            userSync = "APP_UID=" + appUid + "; "
+                    + "if ! id dsh >/dev/null 2>&1; then "
+                    + "  getent group dsh >/dev/null 2>&1 || groupadd -o -g \"$APP_UID\" dsh >/dev/null 2>&1 || true; "
+                    + "  useradd -M -o -u \"$APP_UID\" -g \"$APP_UID\" -d /home/dsh -s /bin/bash dsh >/dev/null 2>&1 "
+                    + "    || useradd -M -d /home/dsh -s /bin/bash dsh; "
+                    + "else "
+                    + "  OLD_UID=$(id -u dsh 2>/dev/null || true); "
+                    + "  OLD_GID=$(id -g dsh 2>/dev/null || true); "
+                    + "  if [ \"$OLD_UID\" != \"$APP_UID\" ] || [ \"$OLD_GID\" != \"$APP_UID\" ]; then "
+                    + "    if getent group dsh >/dev/null 2>&1; then "
+                    + "      (awk -F: -v OFS=: -v g=\"$APP_UID\" '$1==\"dsh\"{$3=g}{print}' /etc/group > /etc/group.dsh.tmp "
+                    + "        && [ -s /etc/group.dsh.tmp ] && chmod 0644 /etc/group.dsh.tmp && mv /etc/group.dsh.tmp /etc/group) "
+                    + "        || rm -f /etc/group.dsh.tmp; "
+                    + "    else "
+                    + "      groupadd -o -g \"$APP_UID\" dsh >/dev/null 2>&1 || true; "
+                    + "    fi; "
+                    + "    (awk -F: -v OFS=: -v u=\"$APP_UID\" '$1==\"dsh\"{$3=u;$4=u}{print}' /etc/passwd > /etc/passwd.dsh.tmp "
+                    + "      && [ -s /etc/passwd.dsh.tmp ] && chmod 0644 /etc/passwd.dsh.tmp && mv /etc/passwd.dsh.tmp /etc/passwd) "
+                    + "      || rm -f /etc/passwd.dsh.tmp; "
+                    + "    if [ -n \"$OLD_UID\" ] && [ \"$OLD_UID\" != \"0\" ] && [ \"$OLD_UID\" != \"$APP_UID\" ]; then "
+                    + "      find /home/dsh -xdev -uid \"$OLD_UID\" -exec chown \"$APP_UID:$APP_UID\" {} + 2>/dev/null || true; "
+                    + "    fi; "
+                    + "  fi; "
+                    + "fi; ";
+        } else {
+            userSync = "id dsh >/dev/null 2>&1 || useradd -d /home/dsh -s /bin/bash dsh; ";
+        }
+        String profileContent = chroot
+                ? "export PATH=/opt/node/bin:$PATH\\nif [ \"$(id -u)\" = \"0\" ]; then umask 0002; fi\\n"
+                : "export PATH=/opt/node/bin:$PATH\\n";
         inner.add("mkdir -p /run/sshd && chown root:root /run/sshd 2>/dev/null || true; "
                 + "chmod 0755 /run/sshd 2>/dev/null || true; "
                 + "ssh-keygen -A >/dev/null 2>&1; "
                 + "chown root:root /etc/ssh/ssh_host_* 2>/dev/null || true; "
                 + "chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true; "
                 + "groupadd -f -g 3003 aid_inet >/dev/null 2>&1 || true; "
-                + "id dsh >/dev/null 2>&1 || useradd -d /home/dsh -s /bin/bash dsh; "
+                + userSync
                 + "usermod -aG aid_inet dsh >/dev/null 2>&1 || true; "
                 + "echo 'dsh:" + pw + "' | chpasswd && echo 'root:" + pw + "' | chpasswd && "
-                + "printf 'export PATH=/opt/node/bin:$PATH\\n' > /etc/profile.d/dsh-node.sh && "
+                + "printf '" + profileContent + "' > /etc/profile.d/dsh-node.sh && "
+                + "(chmod 0644 /etc/profile.d/dsh-node.sh 2>/dev/null || true) && "
                 + "exec /usr/sbin/sshd -D -e"
                 + " -o ListenAddress=127.0.0.1:" + port
                 + " -o PermitRootLogin=yes -o PasswordAuthentication=yes");
