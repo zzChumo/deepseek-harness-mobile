@@ -1,0 +1,79 @@
+name: Mobile CI
+
+on:
+  push:
+    branches: [dev, master]
+    paths:
+      - 'dsh-mobile/**'
+      - '.github/workflows/mobile-ci.yml'
+      - 'cliff.toml'
+  pull_request:
+    branches: [dev, master]
+    paths:
+      - 'dsh-mobile/**'
+      - '.github/workflows/mobile-ci.yml'
+      - 'cliff.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mobile-verify:
+    name: Tool gates, overlay check & Android debug verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Check tool scripts and overlay
+        run: |
+          bash -n dsh-mobile/tools/aapt2 dsh-mobile/tools/verify-nohardlink/verify.sh
+          python3 -m py_compile dsh-mobile/tools/generate-changelog.py
+          node dsh-mobile/tools/verify-tool-scripts.mjs
+          node dsh-mobile/tools/verify-harness-overlay.mjs
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort | tail -1 || true)"
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+          fi
+
+      - name: Compile Android debug build and run lint
+        working-directory: dsh-mobile
+        run: |
+          ./gradlew :app:compileDebugJavaWithJavac :app:lintDebug \
+            --no-daemon \
+            --console=plain \
+            --stacktrace
+
+      - name: Upload Android lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-ci-reports
+          path: dsh-mobile/app/build/reports/lint-results-debug.*
+          retention-days: 7
+          if-no-files-found: ignore
