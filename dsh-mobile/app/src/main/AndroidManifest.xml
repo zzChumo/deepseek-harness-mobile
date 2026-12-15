@@ -18,7 +18,8 @@
 
     <application
         android:label="@string/app_name"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="true"
         android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
@@ -28,6 +29,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:theme="@style/Theme.Harness.M3"
             android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|smallestScreenSize"
             android:windowSoftInputMode="adjustResize">
@@ -41,8 +43,10 @@
             android:name=".SetupActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|smallestScreenSize" />
-        <activity android:name=".SettingsActivity" android:exported="false" />
-        <activity android:name=".ConfigEditorActivity" android:exported="false" />
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Harness.M3" />
         <activity
             android:name=".FileManagerActivity"
             android:exported="false"

@@ -6,9 +6,25 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
-/** 组装并启动 proot 容器进程。 */
+/** 容器执行统一入口：root（优先 KernelSU）下走 chroot，无 root 自动回退 proot。 */
 public final class ProotRunner {
+
+    public static boolean isChrootMode() {
+        return RootDetector.get().isChroot();
+    }
+
+    /** 容器基本可用性检查：chroot 模式不依赖 proot 二进制。 */
+    public static boolean isContainerReady(Context ctx) {
+        if (!new File(rootfsDir(ctx), "bin/bash").isFile()) return false;
+        return isChrootMode() || prootBin(ctx).isFile();
+    }
+
+    public static File pidFile(Context ctx, String tag) {
+        if (tag == null || tag.isEmpty()) return null;
+        return new File(new File(baseDir(ctx), "pids"), tag + ".pid");
+    }
 
     public static File baseDir(Context ctx) {
         return new File(ctx.getFilesDir(), "bootstrap");
@@ -27,8 +43,9 @@ public final class ProotRunner {
         return new File(baseDir(ctx), "lib");
     }
 
-    /** 设置 proot 进程所需的宿主侧环境变量。 */
+    /** 设置 proot 进程所需的宿主侧环境变量（chroot 模式无需设置）。 */
     public static void applyEnv(Context ctx, ProcessBuilder pb) {
+        if (isChrootMode()) return;
         pb.environment().put("PROOT_TMP_DIR", tmpDir(ctx).getAbsolutePath());
         if (libDir(ctx).isDirectory()) {
             pb.environment().put("LD_LIBRARY_PATH", libDir(ctx).getAbsolutePath());
@@ -70,11 +87,23 @@ public final class ProotRunner {
     }
 
     /**
-     * 组装 proot 命令。
+     * 组装容器命令（有 root 用 chroot，无 root 用 proot）。
      *
      * @param inner 容器内要执行的命令及其参数
      */
-    public static List<String> buildCommand(Context ctx, List<String> inner) {
+    public static List<String> buildCommand(Context ctx, List<String> inner) throws IOException {
+        return buildCommand(ctx, inner, null);
+    }
+
+    public static List<String> buildCommand(Context ctx, List<String> inner, File pidFile) throws IOException {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot()) {
+            return ChrootRunner.buildCommand(ctx, env, inner, pidFile);
+        }
+        return buildProotCommand(ctx, inner);
+    }
+
+    private static List<String> buildProotCommand(Context ctx, List<String> inner) {
         Prefs prefs = Prefs.of(ctx);
         List<String> cmd = new ArrayList<>();
         cmd.add(prootBin(ctx).getAbsolutePath());
@@ -138,21 +167,74 @@ public final class ProotRunner {
     }
 
     public static Process exec(Context ctx, List<String> inner, File logFile) throws IOException {
+        return exec(ctx, inner, logFile, null);
+    }
+
+    public static Process exec(Context ctx, List<String> inner, File logFile, String pidTag) throws IOException {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot()) {
+            return ChrootRunner.exec(ctx, env, inner, logFile, pidFile(ctx, pidTag));
+        }
         ensureExecutable(ctx);
-        ProcessBuilder pb = new ProcessBuilder(buildCommand(ctx, inner));
+        ProcessBuilder pb = new ProcessBuilder(buildProotCommand(ctx, inner));
         applyEnv(ctx, pb);
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
         return pb.start();
     }
 
-    /** 以管道方式启动容器进程：调用方持有 stdin/stdout（交互式终端用），不落日志文件。 */
+    /** 以管道方式启动容器进程：调用方持有 stdin/stdout（交互式终端/Web 用），不落日志文件。 */
     public static Process execPiped(Context ctx, List<String> inner) throws IOException {
+        return execPiped(ctx, inner, null);
+    }
+
+    public static Process execPiped(Context ctx, List<String> inner, String pidTag) throws IOException {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot()) {
+            return ChrootRunner.execPiped(ctx, env, inner, pidFile(ctx, pidTag));
+        }
         ensureExecutable(ctx);
-        ProcessBuilder pb = new ProcessBuilder(buildCommand(ctx, inner));
+        ProcessBuilder pb = new ProcessBuilder(buildProotCommand(ctx, inner));
         applyEnv(ctx, pb);
         pb.redirectErrorStream(true);
         return pb.start();
+    }
+
+    /** 终止容器进程：chroot 模式先按 pidfile 终止 root 进程树，再销毁 Java 侧句柄。 */
+    public static void destroyProcess(Context ctx, Process p, String pidTag) {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot() && pidTag != null && !pidTag.isEmpty()) {
+            ChrootRunner.killByPidFile(env, pidFile(ctx, pidTag));
+        }
+        if (p != null) {
+            p.destroy();
+            try {
+                if (!p.waitFor(3, TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                p.destroyForcibly();
+            }
+        }
+    }
+
+    /** chroot 模式下将 opt/node 与 home/dsh 属主同步回 App UID，便于 Java 侧写入。 */
+    public static void fixAppOwnedDirs(Context ctx) {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot()) {
+            ChrootRunner.fixAppOwnedDirs(ctx, env);
+        }
+    }
+
+    /** 删除容器目录：chroot 模式下先按 root 卸载残留挂载再递归删除，失败或 proot 时走 Java 删除。 */
+    public static void deletePath(Context ctx, File target) {
+        if (target == null) return;
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot() && ChrootRunner.deletePath(env, target)) {
+            return;
+        }
+        BootstrapInstaller.deleteRecursively(target);
     }
 
     /** 防御性处理：历史版本可能装过无执行位的 proot。 */
@@ -180,34 +262,13 @@ public final class ProotRunner {
         inner.add("127.0.0.1");
         inner.add("--port");
         inner.add(String.valueOf(port));
-        // dsh 0.1.5 起浏览器入口带 token 鉴权：不传 --no-open 会尝试拉起宿主
-        // 默认浏览器（容器里必然失败，且日志多一行噪音）；带 token 的 URL 仍会
-        // 打印到 stdout，由 HarnessService 实时抓取后交给 WebView 完成 cookie 交换。
+        // 传 --no-open 避免尝试拉起宿主默认浏览器（容器里必然失败，且日志多一行噪音）。
         inner.add("--no-open");
-        return execPiped(ctx, inner);
+        return execPiped(ctx, inner, "dsh-web");
     }
 
     /**
-     * 从 dsh web 的一行输出里提取带 token 的本机认证 URL。
-     * 形如 `dsh web: http://127.0.0.1:3080/?token=xxx (LAN: ...)`。
-     *
-     * @param line dsh web 的 stdout 行
-     * @param port 期望端口；不匹配的行丢弃，避免抓到旧进程残留
-     * @return 提取到的完整认证 URL；该行不是认证 URL 时返回 {@code null}
-     */
-    public static String extractAuthUrl(String line, int port) {
-        int at = line.indexOf("dsh web: http");
-        if (at < 0) return null;
-        String s = line.substring(at + "dsh web: ".length()).trim();
-        int sp = s.indexOf(' ');
-        if (sp >= 0) s = s.substring(0, sp);
-        if (!s.contains("token=")) return null;
-        if (!s.contains("127.0.0.1:" + port) && !s.contains("localhost:" + port)) return null;
-        return s;
-    }
-
-    /**
-     * 启动容器内 sshd（-D 前台模式，生命周期随 proot 进程，服务停止时一起回收）。
+     * 启动容器内 sshd（-D 前台模式，服务停止时一起回收）。
      * 只监听 127.0.0.1：本机终端（Termux 等）直连；电脑走 adb forward。
      * host keys、/run/sshd 与 root 密码在每次启动时确保/同步（幂等）。
      */
@@ -218,13 +279,20 @@ public final class ProotRunner {
         inner.add("-c");
         // 普通用户 dsh（home=/home/dsh）：root 登录 shell 的 PATH 不带 node/npm，
         // 日常操作应用 dsh 用户；/etc/profile.d 给所有登录 shell 补 node 路径。
-        inner.add("mkdir -p /run/sshd && ssh-keygen -A >/dev/null 2>&1; "
+        // chroot 下需确保 /run/sshd 与 host keys 属主权限，并把 dsh 加入 aid_inet(3003) 组。
+        inner.add("mkdir -p /run/sshd && chown root:root /run/sshd 2>/dev/null || true; "
+                + "chmod 0755 /run/sshd 2>/dev/null || true; "
+                + "ssh-keygen -A >/dev/null 2>&1; "
+                + "chown root:root /etc/ssh/ssh_host_* 2>/dev/null || true; "
+                + "chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true; "
+                + "groupadd -f -g 3003 aid_inet >/dev/null 2>&1 || true; "
                 + "id dsh >/dev/null 2>&1 || useradd -d /home/dsh -s /bin/bash dsh; "
+                + "usermod -aG aid_inet dsh >/dev/null 2>&1 || true; "
                 + "echo 'dsh:" + pw + "' | chpasswd && echo 'root:" + pw + "' | chpasswd && "
                 + "printf 'export PATH=/opt/node/bin:$PATH\\n' > /etc/profile.d/dsh-node.sh && "
                 + "exec /usr/sbin/sshd -D -e"
                 + " -o ListenAddress=127.0.0.1:" + port
                 + " -o PermitRootLogin=yes -o PasswordAuthentication=yes");
-        return exec(ctx, inner, logFile);
+        return exec(ctx, inner, logFile, "dsh-sshd");
     }
 }

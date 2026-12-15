@@ -1,59 +1,43 @@
 package com.dshmobile.app;
 
-import android.app.Activity;
+import androidx.appcompat.app.AppCompatActivity;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.color.DynamicColors;
+import com.google.android.material.color.MaterialColors;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.progressindicator.CircularProgressIndicator;
+
 import android.content.Intent;
 import android.content.res.ColorStateList;
-import android.graphics.Color;
-import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
-import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceError;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
-import android.webkit.ValueCallback;
-import android.webkit.WebChromeClient.FileChooserParams;
-import android.net.Uri;
-import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.TextView;
 
-import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-/** 主界面：全屏 WebView 加载 dsh Web UI，就绪前显示 DeepSeek 风格启动屏。 */
-public class MainActivity extends Activity {
+/** 主界面：标准 Material 3 启动屏（Material You 动态取色），等待服务就绪后自动跳转 SettingsActivity。 */
+public class MainActivity extends AppCompatActivity {
 
-    private WebView webView;
     private FrameLayout splash;
     private TextView splashStatus;
-    private MobileUiInjector injector;
     private Handler handler;
     private volatile boolean stopPolling;
-    private volatile boolean pageFailed;
-    private int loadAttempts;
     private int port;
-    private static final int REQ_FILE_CHOOSER = 42;
-    private ValueCallback<Uri[]> fileCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        DynamicColors.applyToActivityIfAvailable(this);
         super.onCreate(savedInstanceState);
-        requestWindowFeature(Window.FEATURE_NO_TITLE);
 
         Prefs prefs = Prefs.of(this);
         if (!prefs.isSetupDone()) {
@@ -63,7 +47,6 @@ public class MainActivity extends Activity {
         }
         port = prefs.getPort();
         handler = new Handler(Looper.getMainLooper());
-        injector = new MobileUiInjector(this);
 
         // 权限适配：Android 12 及以下请求存储权限（/sdcard/dsh-shared 兜底映射）；
         // Android 13+（含 16）前台服务通知改为主动申请 POST_NOTIFICATIONS——
@@ -83,10 +66,8 @@ public class MainActivity extends Activity {
         }
 
         buildUi();
-        warnIfWebViewTooOld();
         checkUpdate();
-        HarnessService.startService(this);
-        waitForServerAndLoad();
+        detectAndStartService();
     }
 
     // ---------- 版本更新检查 ----------
@@ -120,12 +101,12 @@ public class MainActivity extends Activity {
     }
 
     private void maybeShowUpdate(String tag, String notes) {
-        if (isFinishing() || tag.isEmpty()) return;
+        if (isFinishing() || isDestroyed() || tag.isEmpty()) return;
         String latest = tag.startsWith("v") ? tag.substring(1) : tag;
         if (compareVersion(latest, currentVersion()) <= 0) return;
         String body = notes == null ? "" : notes.trim();
         if (body.length() > 500) body = body.substring(0, 500) + "…";
-        new android.app.AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
                 .setTitle("发现新版本 " + tag)
                 .setMessage(body.isEmpty() ? "当前 v" + currentVersion() + "，可更新到 " + tag + "。" : body)
                 .setPositiveButton("立即更新", (d, w) -> {
@@ -170,203 +151,20 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 老 WebView（Chrome < 116，EMUI/旧系统常见）缺一堆现代 API，
-     *  dsh 界面会报错甚至渲染进程崩溃（issue #2/#4）。polyfill 已尽力补，
-     *  仍提示用户去更新内核——这是治本。 */
-    private void warnIfWebViewTooOld() {
-        try {
-            android.content.pm.PackageInfo pi = android.webkit.WebView.getCurrentWebViewPackage();
-            String v = pi == null ? null : pi.versionName;
-            if (v == null) return;
-            int dot = v.indexOf('.');
-            int major = Integer.parseInt(dot > 0 ? v.substring(0, dot) : v);
-            if (major < 116) {
-                android.widget.Toast.makeText(this,
-                        "浏览器内核过旧（" + v + "），dsh 界面可能报错或闪退，"
-                                + "请更新 Android System WebView 或 Chrome",
-                        android.widget.Toast.LENGTH_LONG).show();
-            }
-        } catch (Exception ignored) {
-            // 版本号解析不了就不提示，不阻断主流程
-        }
-    }
-
     private void buildUi() {
-        FrameLayout root = new FrameLayout(this);
-
-        webView = new WebView(this);
-        WebSettings s = webView.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
-        s.setMediaPlaybackRequiresUserGesture(false);
-        s.setUseWideViewPort(true);
-        s.setLoadWithOverviewMode(true);
-        s.setBuiltInZoomControls(false);
-        s.setDisplayZoomControls(false);
-        s.setAllowFileAccess(false);
-        s.setAllowContentAccess(false);
-        s.setJavaScriptCanOpenWindowsAutomatically(true);
-        // dsh 0.1.5 签发的会话 cookie 必须被 WebView 接收并回送，否则每次请求都 401
-        android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
-        cm.setAcceptCookie(true);
-        cm.setAcceptThirdPartyCookies(webView, true);
-        webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                pageFailed = false;
-                injector.injectEarlyPolyfill(view);
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                if (pageFailed) return;
-                injector.inject(view);
-                // dsh 0.1.5 鉴权：若这一页是 401 文案（"authentication required"），
-                // 说明没带上有效 token/cookie——等认证 URL 就绪后重载一次。
-                view.evaluateJavascript(
-                        "(function(){var t=(document.body&&document.body.innerText)||'';"
-                                + "return t.indexOf('authentication required')>=0;})()",
-                        value -> {
-                            if ("true".equals(value)) {
-                                scheduleReload();
-                            } else {
-                                dismissSplash();
-                            }
-                        });
-            }
-
-            @Override
-            public void onReceivedError(WebView view, WebResourceRequest request,
-                                        WebResourceError error) {
-                // 只关心主框架：子资源失败不影响页面可用性
-                if (request.isForMainFrame()) {
-                    pageFailed = true;
-                    scheduleReload();
-                }
-            }
-
-            @Override
-            public void onReceivedHttpError(WebView view, WebResourceRequest request,
-                                            android.webkit.WebResourceResponse errorResponse) {
-                // dsh 鉴权失败（401）时 WebView 直接显示
-                // ERR_HTTP_RESPONSE_CODE_FAILURE 原生错误页，onPageFinished 抓不到
-                // 401 文案；这里拦住并重签 cookie 重载。
-                if (request.isForMainFrame() && errorResponse.getStatusCode() == 401) {
-                    pageFailed = true;
-                    scheduleReload();
-                }
-            }
-        });
-        webView.setWebChromeClient(new WebChromeClient() {
-            /**
-             * 网页里的 <input type="file">（dsh 附件/上传插件都走这个）在
-             * Android WebView 里默认被静默吞掉——必须在这里调起系统文件
-             * 选择器，否则点上传毫无反应。
-             */
-            @Override
-            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
-                                             FileChooserParams params) {
-                if (fileCallback != null) fileCallback.onReceiveValue(null);
-                fileCallback = callback;
-                try {
-                    // createIntent() 自带 accept 类型与多选标志
-                    startActivityForResult(params.createIntent(), REQ_FILE_CHOOSER);
-                    return true;
-                } catch (Exception e) {
-                    // 没有能处理选取的应用等情况：归还回调避免网页侧卡死
-                    fileCallback = null;
-                    callback.onReceiveValue(null);
-                    return true;
-                }
-            }
-        });
-        webView.addJavascriptInterface(new DshBridge(), "DshNative");
-        root.addView(webView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        root.addView(buildFabs());
-
         splash = buildSplash();
-        root.addView(splash, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        setContentView(root);
-    }
-
-    /**
-     * 网页 → 原生桥（inject.js 拦截网页按钮后调用）。
-     * 注意：@JavascriptInterface 方法跑在 WebView 后台线程，UI 操作必须 post 回主线程。
-     */
-    private final class DshBridge {
-        /** 设置弹窗「打开配置文件」：桌面走 xdg-open，容器里没有必失败 → 原生编辑器。 */
-        @android.webkit.JavascriptInterface
-        public void openConfig() {
-            handler.post(() -> {
-                if (!isFinishing()) {
-                    startActivity(new Intent(MainActivity.this, ConfigEditorActivity.class));
-                }
-            });
-        }
-
-        /** 设置-插件页「添加插件」：后台线程跑 dsh plugin --profile web add，完成后回调 JS。 */
-        @android.webkit.JavascriptInterface
-        public void installPlugin(final String spec) {
-            new Thread(() -> {
-                final PluginInstaller.Result r = PluginInstaller.install(MainActivity.this, spec);
-                final String json = "{\"ok\":" + r.ok + ",\"output\":"
-                        + org.json.JSONObject.quote(r.output) + "}";
-                handler.post(() -> {
-                    if (webView != null) {
-                        webView.evaluateJavascript(
-                                "window.__dshOnPluginInstallResult && window.__dshOnPluginInstallResult(" + json + ")",
-                                null);
-                    }
-                });
-            }, "dsh-plugin-install").start();
-        }
-    }
-
-    /** 右缘悬浮按钮组：文件管理器（上）+ 容器终端（下），半透明避免遮挡 dsh 界面。 */
-    private View buildFabs() {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.addView(fab("📁", v ->
-                startActivity(new Intent(this, FileManagerActivity.class))));
-        View term = fab(">_", v ->
-                startActivity(new Intent(this, TerminalActivity.class)));
-        LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) term.getLayoutParams();
-        tlp.topMargin = Ui.dp(this, 12);
-        col.addView(term, tlp);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-        lp.rightMargin = Ui.dp(this, 6);
-        col.setLayoutParams(lp);
-        return col;
-    }
-
-    private View fab(String text, View.OnClickListener click) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(15);
-        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tv.setGravity(Gravity.CENTER);
-        GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.OVAL);
-        g.setColor(Ui.PRIMARY);
-        tv.setBackground(g);
-        tv.setAlpha(0.85f);
-        int size = Ui.dp(this, 44);
-        tv.setLayoutParams(new LinearLayout.LayoutParams(size, size));
-        tv.setOnClickListener(click);
-        return tv;
+        setContentView(splash);
     }
 
     private FrameLayout buildSplash() {
         FrameLayout fl = new FrameLayout(this);
-        fl.setBackgroundColor(Ui.bg(this));
+        int surfaceColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorSurface, Ui.bg(this));
+        int onSurfaceColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorOnSurface, Ui.text(this));
+        int onSurfaceVariantColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorOnSurfaceVariant, Ui.textSecondary(this));
+        fl.setBackgroundColor(surfaceColor);
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -375,23 +173,26 @@ public class MainActivity extends Activity {
         box.setPadding(pad, pad, pad, pad);
 
         // DeepSeek Harness 官方鲸鱼标（图标本身含品牌识别，不再配文字）
-        // 矢量本体是黑色填充，深色模式下按文字色着色，否则黑鲸贴黑底看不见
+        // 矢量本体是黑色填充，深色模式下按 M3 onSurface 着色
         ImageView logo = new ImageView(this);
         Drawable d = getResources().getDrawable(R.drawable.ic_dsh_brand, null);
         logo.setImageDrawable(d);
-        logo.setImageTintList(ColorStateList.valueOf(Ui.text(this)));
+        logo.setImageTintList(ColorStateList.valueOf(onSurfaceColor));
         int logoSize = Ui.dp(this, 96);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(logoSize, logoSize);
         box.addView(logo, llp);
 
-        ProgressBar pb = new ProgressBar(this);
-        pb.setIndeterminateTintList(ColorStateList.valueOf(Ui.PRIMARY));
+        CircularProgressIndicator pb = new CircularProgressIndicator(this);
+        pb.setIndeterminate(true);
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         plp.topMargin = Ui.dp(this, 32);
         box.addView(pb, plp);
 
-        splashStatus = Ui.hint(this, "正在启动容器…");
+        splashStatus = new TextView(this);
+        splashStatus.setText("正在启动容器…");
+        splashStatus.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
+        splashStatus.setTextColor(onSurfaceVariantColor);
         splashStatus.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams stlp = Ui.matchWrap();
         stlp.topMargin = Ui.dp(this, 16);
@@ -404,25 +205,30 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.topMargin = Ui.dp(this, 40);
 
-        Button settings = Ui.outlineButton(this, "设置");
+        MaterialButton settings = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        settings.setText("设置");
         settings.setOnClickListener(v ->
                 startActivity(new Intent(this, SettingsActivity.class)));
         btns.addView(settings);
 
-        // 启动失败时也能进终端排查容器（Web 服务起不来时尤其有用）
-        Button term = Ui.outlineButton(this, "终端");
+        // 启动失败时也能进终端排查容器
+        MaterialButton term = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        term.setText("终端");
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 48));
-        tlp.leftMargin = Ui.dp(this, 16);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = Ui.dp(this, 12);
         term.setLayoutParams(tlp);
         term.setOnClickListener(v ->
                 startActivity(new Intent(this, TerminalActivity.class)));
         btns.addView(term);
 
-        Button reinstall = Ui.primaryButton(this, "重新安装");
+        MaterialButton reinstall = new MaterialButton(this);
+        reinstall.setText("重新安装");
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 48));
-        rlp.leftMargin = Ui.dp(this, 16);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.leftMargin = Ui.dp(this, 12);
         reinstall.setLayoutParams(rlp);
         reinstall.setOnClickListener(v ->
                 startActivity(new Intent(this, SetupActivity.class)));
@@ -437,9 +243,24 @@ public class MainActivity extends Activity {
         return fl;
     }
 
-    /** 后台轮询 Web 服务（真实 HTTP 请求），就绪后加载页面；启动屏保留到页面渲染完成。 */
-    private void waitForServerAndLoad() {
+    /** 启动时探测 su / sudo（优先 KernelSU），决定走 chroot 还是回退 proot，然后再拉起容器服务。 */
+    private void detectAndStartService() {
+        splashStatus.setText("正在检测运行环境（su / sudo）…");
+        new Thread(() -> {
+            final RootDetector.RootEnv env = RootDetector.detectFresh();
+            handler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                splashStatus.setText("正在启动容器（" + env.shortLabel() + "）…");
+                HarnessService.startService(MainActivity.this);
+                waitForServerAndLoad(env);
+            });
+        }, "dsh-root-init").start();
+    }
+
+    /** 后台轮询服务（真实 HTTP 请求），就绪后自动跳转设置页。 */
+    private void waitForServerAndLoad(final RootDetector.RootEnv env) {
         stopPolling = false;
+        final String mode = env.shortLabel();
         new Thread(() -> {
             long deadline = System.currentTimeMillis() + 120_000;
             boolean up = false;
@@ -451,8 +272,8 @@ public class MainActivity extends Activity {
                 final long left = (deadline - System.currentTimeMillis()) / 1000;
                 handler.post(() -> splashStatus.setText(
                         HarnessService.isRunning()
-                                ? "容器已启动，等待 Web 服务就绪… (" + left + "s)"
-                                : "正在启动容器… (" + left + "s)"));
+                                ? "容器已启动（" + mode + "），等待服务就绪… (" + left + "s)"
+                                : "正在启动容器（" + mode + "）… (" + left + "s)"));
                 try {
                     Thread.sleep(1000);
                 } catch (InterruptedException e) {
@@ -461,252 +282,19 @@ public class MainActivity extends Activity {
             }
             final boolean ok = up;
             handler.post(() -> {
-                if (isFinishing()) return;
+                if (isFinishing() || isDestroyed()) return;
                 if (ok) {
-                    splashStatus.setText("正在加载界面…");
-                    // 认证 cookie 由 CookieMinter 直接从容器内持久签名密钥自签，
-                    // 不依赖抓取 dsh web 的 stdout；loadMainUrl 内部会等密钥就绪。
-                    loadMainUrl(authenticatedUrl());
+                    startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+                    finish();
                 } else {
-                    splashStatus.setText("等待超时。请到设置查看日志，或点“重新安装”。");
+                    splashStatus.setText("等待超时（" + mode + "）。请到设置查看日志，或点“重新安装”。");
                 }
             });
         }, "dsh-port-poll").start();
     }
 
-    /**
-     * dsh 0.1.5 起 Web 入口带 token 鉴权：进程启动时打印
-     * `dsh web: http://127.0.0.1:<port>/?token=<随机值>`，根路径无 token/无
-     * 有效 cookie 直接 401。首选 {@link CookieMinter} 自签 cookie；此处提供
-     * 认证 URL 作为回退（HarnessService 实时抓取的优先，日志兜底）。
-     *
-     * @return 带 token 的认证 URL；没有则 {@code null}。
-     */
-    private String authenticatedUrl() {
-        String live = HarnessService.getWebAuthUrl();
-        if (live != null && live.contains("token=")) return live;
-        return firstTokenUrl();
-    }
-
-    /** 从 dsh web 日志里抓最后一条本端口的认证 URL（作为内存抓取的兜底）。 */
-    private String firstTokenUrl() {
-        java.util.List<String> all = allTokenUrls();
-        return all.isEmpty() ? null : all.get(all.size() - 1);
-    }
-
-    /** 收集 dsh web 日志中全部带 token 的认证 URL（按出现顺序）。 */
-    private java.util.List<String> allTokenUrls() {
-        java.util.List<String> out = new java.util.ArrayList<>();
-        File log = new File(ProotRunner.baseDir(this), "dsh-web.log");
-        if (!log.isFile()) return out;
-        String host = "127.0.0.1:" + port;
-        String alt = "localhost:" + port;
-        try (java.io.BufferedReader r = new java.io.BufferedReader(
-                new java.io.InputStreamReader(new java.io.FileInputStream(log), "UTF-8"))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                String s = ProotRunner.extractAuthUrl(line, port);
-                if (s != null && (s.contains(host) || s.contains(alt))) out.add(s);
-            }
-        } catch (Exception ignored) {
-        }
-        return out;
-    }
-
-    /**
-     * 加载 dsh Web 根路径。先确保能拿到一枚有效会话 cookie，并等 dsh web 真正
-     * 开始应答「已鉴权的根路径」（HTTP 200）后再加载——容器与插件树装配需要一个
-     * 过程，过早加载会撞上 401/连接失败，也就是用户看到的长时间转圈。
-     *
-     * <p>cookie 首选 {@link CookieMinter} 自签（读容器内持久签名密钥）；密钥未
-     * 落盘时宽限重试，仍拿不到则回退 token 交换/裸加载。全过程在后台线程，绝不
-     * 阻塞主线程；无论成败都写一份诊断到共享存储。
-     */
-    private void loadMainUrl(String authUrl) {
-        loadAttempts++;
-        final String root = "http://127.0.0.1:" + port + "/";
-        new Thread(() -> {
-            StringBuilder dbg = new StringBuilder();
-            dbg.append("version=").append(currentVersion()).append('\n');
-            dbg.append("port=").append(port).append('\n');
-            for (File f : CookieMinter.candidates(MainActivity.this)) {
-                byte[] sec = CookieMinter.readSecret(f);
-                if (!f.isFile() && sec == null) continue;
-                dbg.append("cred ").append(f.getAbsolutePath())
-                        .append(" exists=").append(f.isFile())
-                        .append(" secret=").append(sec == null ? "null" : (sec.length + "B"))
-                        .append('\n');
-            }
-
-            // 等「带 cookie 的根路径」返回 200：密钥可能尚未落盘、dsh 可能还在
-            // 装配插件树。期间持续重签 cookie 并探测，直到就绪或超时（120s）。
-            String cookie = null;
-            int lastStatus = -1;
-            long deadline = System.currentTimeMillis() + 120_000;
-            while (!stopPolling && System.currentTimeMillis() < deadline) {
-                if (cookie == null) cookie = CookieMinter.mint(MainActivity.this, port);
-                if (cookie == null) {
-                    // 密钥还没出现：退而求其次，先探一次裸根路径
-                    lastStatus = httpStatus(root, null);
-                } else {
-                    lastStatus = httpStatus(root, cookie);
-                    if (lastStatus == 401) {
-                        // 带 cookie 仍 401：多半是服务/密钥尚未就绪，重签再试
-                        cookie = null;
-                    }
-                }
-                if (lastStatus == 200) break;
-                // token 交换回退：仅当完全拿不到密钥时尝试
-                if (cookie == null && authUrl != null) {
-                    String c = exchangeTokenForCookie(authUrl);
-                    if (c != null) cookie = c;
-                }
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    break;
-                }
-            }
-            dbg.append("lastStatus=").append(lastStatus)
-                    .append(" cookie=").append(cookie != null)
-                    .append(" liveAuthUrl=").append(HarnessService.getWebAuthUrl())
-                    .append('\n');
-
-            final String c = cookie;
-            // 同时为 localhost 与 127.0.0.1 两个 authority 各签一枚（cookie 名与
-            // 签名都绑定 authority），写进 CookieManager，规避个别 WebView 对 IP
-            // 字面量 cookie 的挑剔。
-            byte[] secret = CookieMinter.findSecret(MainActivity.this);
-            final String cLocal = secret == null ? null : CookieMinter.sign(secret, "localhost:" + port);
-            handler.post(() -> {
-                if (isFinishing()) return;
-                if (c != null) {
-                    android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
-                    if (cLocal != null) cm.setCookie("http://localhost:" + port + "/", cLocal);
-                    // 异步落盘成功后再加载，避免 loadUrl 抢在 setCookie 之前
-                    cm.setCookie(root, c, value -> {
-                        cm.flush();
-                        handler.post(() -> {
-                            if (!isFinishing()) webView.loadUrl(root);
-                        });
-                    });
-                } else {
-                    webView.loadUrl(authUrl != null ? authUrl : root);
-                }
-            });
-            writeDiagnostic(dbg.toString());
-        }, "dsh-cookie-load").start();
-    }
-
-
-    /** 直接请求根路径并返回 HTTP 状态码（可选带上 Cookie 头）；异常返回负值。 */
-    private int httpStatus(String url, String cookie) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(10000);
-            conn.setInstanceFollowRedirects(false);
-            if (cookie != null) conn.setRequestProperty("Cookie", cookie);
-            return conn.getResponseCode();
-        } catch (Exception e) {
-            return -1;
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-    }
-
-    /** 把诊断写到共享存储（/sdcard/dsh-shared），便于取回定位；失败静默。 */
-    private void writeDiagnostic(String text) {
-        try {
-            File dir = ProotRunner.sharedDir();
-            if (!dir.isDirectory()) dir.mkdirs();
-            File out = new File(dir, "dsh-auth-debug.txt");
-            try (java.io.FileWriter w = new java.io.FileWriter(out, false)) {
-                w.write(text);
-                w.write("\n---- dsh-web.log tail ----\n");
-                File log = new File(ProotRunner.baseDir(this), "dsh-web.log");
-                if (log.isFile()) {
-                    java.util.List<String> lines = java.nio.file.Files.readAllLines(log.toPath());
-                    int from = Math.max(0, lines.size() - 60);
-                    for (int i = from; i < lines.size(); i++) {
-                        w.write(lines.get(i));
-                        w.write('\n');
-                    }
-                } else {
-                    w.write("(no dsh-web.log)\n");
-                }
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    /**
-     * 直接请求认证 URL，返回服务端下发的会话 cookie（`name=value`）。
-     * 期望 303 + `Set-Cookie`；token 失效时服务端返回 401，此时返回 null。
-     *
-     * @param authUrl HarnessService 捕获的带 token 认证 URL
-     * @return 可直接写入 WebView CookieManager 的 cookie；失败返回 {@code null}
-     */
-    private String exchangeTokenForCookie(String authUrl) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(authUrl).openConnection();
-            conn.setConnectTimeout(3000);
-            conn.setReadTimeout(5000);
-            conn.setInstanceFollowRedirects(false);
-            int code = conn.getResponseCode();
-            if (code < 300 || code >= 400) return null;
-            for (java.util.Map.Entry<String, java.util.List<String>> e
-                    : conn.getHeaderFields().entrySet()) {
-                if (e.getKey() == null || !"Set-Cookie".equalsIgnoreCase(e.getKey())) continue;
-                for (String v : e.getValue()) {
-                    if (v == null || v.isEmpty()) continue;
-                    int semi = v.indexOf(';');
-                    return semi >= 0 ? v.substring(0, semi) : v;
-                }
-            }
-        } catch (Exception ignored) {
-            // 连接失败：退回 WebView 直接加载
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-        return null;
-    }
-
-    /** 主框架加载失败：恢复启动屏提示并有界自动重试（容器可能尚在预热或刚重启）。 */
-    private void scheduleReload() {
-        handler.post(() -> {
-            if (isFinishing()) return;
-            if (loadAttempts >= 15) {
-                showSplash("界面加载失败。请到设置查看日志，或点“重新安装”。");
-                return;
-            }
-            showSplash("连接 Web 服务失败，正在重试…");
-            // cookie 由 CookieMinter 自签（内部含密钥就绪重试），无需等 token
-            handler.postDelayed(() -> {
-                if (!isFinishing()) loadMainUrl(authenticatedUrl());
-            }, 1000);
-        });
-    }
-
-    private void showSplash(String text) {
-        splash.animate().cancel();
-        splash.setAlpha(1f);
-        splash.setVisibility(View.VISIBLE);
-        splashStatus.setText(text);
-    }
-
-    private void dismissSplash() {
-        if (splash.getVisibility() != View.VISIBLE) return;
-        splash.animate().alpha(0f).setDuration(300).withEndAction(() -> {
-            splash.setVisibility(View.GONE);
-            splash.setAlpha(1f);
-        }).start();
-    }
-
     /** TCP 能连上不代表 HTTP 服务就绪（proot/服务预热期会占了端口但不响应），
-     *  必须拿到真实 HTTP 响应才算就绪——否则 loadUrl 打过去就是白屏。 */
+     *  必须拿到真实 HTTP 响应才算就绪。 */
     private static boolean httpReady(int port) {
         HttpURLConnection conn = null;
         try {
@@ -715,7 +303,7 @@ public class MainActivity extends Activity {
             conn.setReadTimeout(1500);
             conn.setInstanceFollowRedirects(false);
             conn.getResponseCode();
-            return true; // 任何 HTTP 响应（含 404/302）都说明 Web 服务已在应答
+            return true; // 任何 HTTP 响应（含 404/302/401）都说明服务已在应答
         } catch (IOException e) {
             return false;
         } finally {
@@ -724,68 +312,8 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        if (webView != null) webView.onResume();
-    }
-
-    @Override
-    protected void onPause() {
-        if (webView != null) webView.onPause();
-        super.onPause();
-    }
-
-    @Override
-    protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        // 从未加载成功过（url 为 null 或上次加载失败）且启动屏还在 → 重新轮询加载
-        if (webView != null && splash.getVisibility() == View.VISIBLE
-                && (webView.getUrl() == null || pageFailed)) {
-            loadAttempts = 0;
-            waitForServerAndLoad();
-        }
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            super.onBackPressed();
-        }
-    }
-
-    @Override
     protected void onDestroy() {
         stopPolling = true;
-        if (webView != null) {
-            webView.destroy();
-        }
         super.onDestroy();
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        if (requestCode == REQ_FILE_CHOOSER) {
-            if (fileCallback != null) {
-                Uri[] results = null;
-                if (resultCode == RESULT_OK && data != null) {
-                    // 多选结果在 clipData，单选在 data
-                    if (data.getClipData() != null) {
-                        int n = data.getClipData().getItemCount();
-                        results = new Uri[n];
-                        for (int i = 0; i < n; i++) {
-                            results[i] = data.getClipData().getItemAt(i).getUri();
-                        }
-                    } else if (data.getData() != null) {
-                        results = new Uri[]{data.getData()};
-                    }
-                }
-                fileCallback.onReceiveValue(results);
-                fileCallback = null;
-            }
-            return;
-        }
-        super.onActivityResult(requestCode, resultCode, data);
     }
 }

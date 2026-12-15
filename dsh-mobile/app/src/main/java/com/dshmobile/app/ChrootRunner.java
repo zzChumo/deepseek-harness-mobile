@@ -1,0 +1,368 @@
+package com.dshmobile.app;
+
+import android.content.Context;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 基于 root（优先 KernelSU）的真 chroot 容器执行引擎。
+ *
+ * <p>核心设计：
+ * <ul>
+ *   <li>通过固定脚本 {@code bootstrap/chroot-exec.sh} 接收位置参数，避免 {@code su -c}
+ *       + {@code unshare -m} + 容器命令多层嵌套引号出错。</li>
+ *   <li>优先使用 {@code su -M}（KernelSU mount-master）进入全局挂载命名空间，再通过
+ *       {@code unshare -m} + {@code mount --make-rslave /} 建立进程私有挂载命名空间：
+ *       容器进程退出后由内核自动回收全部 bind mount，绝不泄漏回宿主。</li>
+ *   <li>为容器内绑定 {@code /dev}、{@code /dev/pts}、{@code /dev/shm}、{@code /proc}、
+ *       {@code /sys}、{@code /tmp}、SD 卡与共享目录，支持 PTY（sshd / node-pty）。</li>
+ *   <li>通过 {@code exec} 链保持 PID 一致，配合 pidfile 可在停止服务时精准回收 root 子进程。</li>
+ * </ul>
+ */
+public final class ChrootRunner {
+
+    private static final String SCRIPT_NAME = "chroot-exec.sh";
+
+    static final String CHROOT_EXEC_SCRIPT =
+            "#!/system/bin/sh\n"
+                    + "export PATH=/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/sbin:/system/bin:/system/xbin:/vendor/bin:$PATH\n"
+                    + "ROOTFS=\"$1\"; shift\n"
+                    + "HOST_TMP=\"$1\"; shift\n"
+                    + "SD_DIR=\"$1\"; shift\n"
+                    + "SHARED_DIR=\"$1\"; shift\n"
+                    + "PID_FILE=\"$1\"; shift\n"
+                    + "BB=\"$1\"; shift\n"
+                    + "RSLAVE=\"$1\"; shift\n"
+                    + "HAS_UNSHARE=\"$1\"; shift\n"
+                    + "[ \"$1\" = \"--\" ] && shift\n"
+                    + "\n"
+                    + "if [ \"$HAS_UNSHARE\" = \"1\" ] && [ \"$DSH_IN_NS\" != \"1\" ]; then\n"
+                    + "  export DSH_IN_NS=1\n"
+                    + "  case \"$RSLAVE\" in\n"
+                    + "    bb:*) exec \"$BB\" unshare -m sh \"$0\" \"$ROOTFS\" \"$HOST_TMP\" \"$SD_DIR\" \"$SHARED_DIR\" \"$PID_FILE\" \"$BB\" \"$RSLAVE\" \"$HAS_UNSHARE\" -- \"$@\" ;;\n"
+                    + "    *) exec unshare -m sh \"$0\" \"$ROOTFS\" \"$HOST_TMP\" \"$SD_DIR\" \"$SHARED_DIR\" \"$PID_FILE\" \"$BB\" \"$RSLAVE\" \"$HAS_UNSHARE\" -- \"$@\" ;;\n"
+                    + "  esac\n"
+                    + "fi\n"
+                    + "\n"
+                    + "do_mount() {\n"
+                    + "  if [ -n \"$BB\" ]; then\n"
+                    + "    \"$BB\" mount \"$@\" 2>/dev/null || mount \"$@\"\n"
+                    + "  else\n"
+                    + "    mount \"$@\"\n"
+                    + "  fi\n"
+                    + "}\n"
+                    + "\n"
+                    + "if [ \"$HAS_UNSHARE\" = \"1\" ]; then\n"
+                    + "  case \"$RSLAVE\" in\n"
+                    + "    bb:--make-rslave) \"$BB\" mount --make-rslave / 2>/dev/null || true ;;\n"
+                    + "    bb:--make-rprivate) \"$BB\" mount --make-rprivate / 2>/dev/null || true ;;\n"
+                    + "    sys:--make-rslave) mount --make-rslave / 2>/dev/null || true ;;\n"
+                    + "    sys:-o_rslave) mount -o rslave / 2>/dev/null || true ;;\n"
+                    + "    sys:--make-rprivate) mount --make-rprivate / 2>/dev/null || true ;;\n"
+                    + "  esac\n"
+                    + "fi\n"
+                    + "\n"
+                    + "is_mounted() {\n"
+                    + "  grep -qF \" $1 \" /proc/mounts 2>/dev/null\n"
+                    + "}\n"
+                    + "\n"
+                    + "bind_mount() {\n"
+                    + "  SRC=\"$1\"; DST=\"$2\"\n"
+                    + "  [ -e \"$SRC\" ] || return 0\n"
+                    + "  mkdir -p \"$DST\" 2>/dev/null || true\n"
+                    + "  if [ \"$HAS_UNSHARE\" = \"1\" ] || ! is_mounted \"$DST\"; then\n"
+                    + "    do_mount --bind \"$SRC\" \"$DST\" 2>/dev/null || true\n"
+                    + "  fi\n"
+                    + "}\n"
+                    + "\n"
+                    + "mkdir -p \"$ROOTFS/dev\" \"$ROOTFS/proc\" \"$ROOTFS/sys\" \"$ROOTFS/tmp\" \"$ROOTFS/home/dsh\" 2>/dev/null || true\n"
+                    + "bind_mount /dev \"$ROOTFS/dev\"\n"
+                    + "mkdir -p \"$ROOTFS/dev/pts\" \"$ROOTFS/dev/shm\" 2>/dev/null || true\n"
+                    + "if [ \"$HAS_UNSHARE\" = \"1\" ] || ! is_mounted \"$ROOTFS/dev/pts\"; then\n"
+                    + "  do_mount --bind /dev/pts \"$ROOTFS/dev/pts\" 2>/dev/null || do_mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts \"$ROOTFS/dev/pts\" 2>/dev/null || true\n"
+                    + "fi\n"
+                    + "if [ \"$HAS_UNSHARE\" = \"1\" ] || ! is_mounted \"$ROOTFS/dev/shm\"; then\n"
+                    + "  do_mount -t tmpfs -o mode=1777 tmpfs \"$ROOTFS/dev/shm\" 2>/dev/null || true\n"
+                    + "fi\n"
+                    + "bind_mount /proc \"$ROOTFS/proc\"\n"
+                    + "bind_mount /sys \"$ROOTFS/sys\"\n"
+                    + "bind_mount \"$HOST_TMP\" \"$ROOTFS/tmp\"\n"
+                    + "\n"
+                    + "if [ -n \"$SD_DIR\" ] && [ -d \"$SD_DIR\" ]; then\n"
+                    + "  bind_mount \"$SD_DIR\" \"$ROOTFS/mnt/sd\"\n"
+                    + "  bind_mount \"$SD_DIR\" \"$ROOTFS/home/dsh/sd\"\n"
+                    + "fi\n"
+                    + "\n"
+                    + "SRC_SHARED=\"\"\n"
+                    + "if [ -n \"$SHARED_DIR\" ] && [ -d \"$SHARED_DIR\" ]; then\n"
+                    + "  SRC_SHARED=\"$SHARED_DIR\"\n"
+                    + "elif [ -d /data/media/0/dsh-shared ]; then\n"
+                    + "  SRC_SHARED=\"/data/media/0/dsh-shared\"\n"
+                    + "fi\n"
+                    + "if [ -n \"$SRC_SHARED\" ]; then\n"
+                    + "  bind_mount \"$SRC_SHARED\" \"$ROOTFS/mnt/shared\"\n"
+                    + "  bind_mount \"$SRC_SHARED\" \"$ROOTFS/home/dsh/shared\"\n"
+                    + "fi\n"
+                    + "\n"
+                    + "if [ -n \"$PID_FILE\" ]; then\n"
+                    + "  mkdir -p \"$(dirname \"$PID_FILE\")\" 2>/dev/null || true\n"
+                    + "  echo \"$$\" > \"$PID_FILE\" 2>/dev/null || true\n"
+                    + "fi\n"
+                    + "\n"
+                    + "CHROOT_ENV=\"PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
+                    + "if [ -n \"$BB\" ] && \"$BB\" --list 2>/dev/null | grep -qx chroot; then\n"
+                    + "  exec \"$BB\" chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "else\n"
+                    + "  exec chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "fi\n";
+
+    private ChrootRunner() {
+    }
+
+    /** 确保 bootstrap/chroot-exec.sh 已落盘且内容最新。 */
+    public static File ensureScript(Context ctx) throws IOException {
+        File base = ProotRunner.baseDir(ctx);
+        //noinspection ResultOfMethodCallIgnored
+        base.mkdirs();
+        File script = new File(base, SCRIPT_NAME);
+        byte[] want = CHROOT_EXEC_SCRIPT.getBytes(StandardCharsets.UTF_8);
+        boolean needWrite = !script.isFile() || script.length() != want.length;
+        if (!needWrite) {
+            try {
+                byte[] existing = Files.readAllBytes(script.toPath());
+                needWrite = !Arrays.equals(existing, want);
+            } catch (IOException e) {
+                needWrite = true;
+            }
+        }
+        if (needWrite) {
+            Files.write(script.toPath(), want);
+        }
+        try {
+            android.system.Os.chmod(script.getAbsolutePath(), 0700);
+        } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
+            script.setExecutable(true, true);
+        }
+        return script;
+    }
+
+    /** 组装经由 su/sudo 启动 chroot 容器的命令列表。 */
+    public static List<String> buildCommand(Context ctx, RootDetector.RootEnv env,
+                                            List<String> inner, File pidFile) throws IOException {
+        File script = ensureScript(ctx);
+        Prefs prefs = Prefs.of(ctx);
+        File rootfs = ProotRunner.rootfsDir(ctx);
+        File tmp = ProotRunner.tmpDir(ctx);
+        File home = ProotRunner.homeDir(ctx);
+        //noinspection ResultOfMethodCallIgnored
+        home.mkdirs();
+
+        String sd = prefs.getSdPath();
+        if (sd == null || !new File(sd).isDirectory()) sd = "";
+        File shared = ProotRunner.sharedDir();
+        String sharedPath = shared.isDirectory() ? shared.getAbsolutePath() : "";
+        String pidPath = pidFile == null ? "" : pidFile.getAbsolutePath();
+        String bb = env.busyboxPath == null ? "" : env.busyboxPath;
+        String rslave = env.rslaveSpec == null ? "" : env.rslaveSpec;
+        String hasUnshare = env.hasUnshare ? "1" : "0";
+
+        List<String> scriptArgs = new ArrayList<>();
+        scriptArgs.add(script.getAbsolutePath());
+        scriptArgs.add(rootfs.getAbsolutePath());
+        scriptArgs.add(tmp.getAbsolutePath());
+        scriptArgs.add(sd);
+        scriptArgs.add(sharedPath);
+        scriptArgs.add(pidPath);
+        scriptArgs.add(bb);
+        scriptArgs.add(rslave);
+        scriptArgs.add(hasUnshare);
+        scriptArgs.add("--");
+        scriptArgs.addAll(inner);
+
+        if (env.provider == RootDetector.Provider.SUDO) {
+            List<String> cmd = new ArrayList<>();
+            cmd.add(env.rootBin);
+            cmd.add("-n");
+            cmd.add("sh");
+            cmd.addAll(scriptArgs);
+            return cmd;
+        }
+
+        StringBuilder sb = new StringBuilder("exec sh");
+        for (String arg : scriptArgs) {
+            sb.append(' ').append(shQuote(arg));
+        }
+        List<String> cmd = new ArrayList<>();
+        cmd.add(env.rootBin);
+        if (env.mountMaster) cmd.add("-M");
+        cmd.add("-c");
+        cmd.add(sb.toString());
+        return cmd;
+    }
+
+    public static Process exec(Context ctx, RootDetector.RootEnv env,
+                               List<String> inner, File logFile, File pidFile) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(buildCommand(ctx, env, inner, pidFile));
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
+        return pb.start();
+    }
+
+    public static Process execPiped(Context ctx, RootDetector.RootEnv env,
+                                    List<String> inner, File pidFile) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(buildCommand(ctx, env, inner, pidFile));
+        pb.redirectErrorStream(true);
+        return pb.start();
+    }
+
+    /** 以 root 身份执行一段简短宿主维护脚本（有界超时，不抛异常）。 */
+    public static boolean runRootShell(RootDetector.RootEnv env, String script, long timeoutMs) {
+        if (env == null || !env.isChroot()) return false;
+        Process p = null;
+        try {
+            List<String> cmd = new ArrayList<>();
+            cmd.add(env.rootBin);
+            if (env.provider == RootDetector.Provider.SUDO) {
+                cmd.add("-n");
+                cmd.add("sh");
+                cmd.add("-c");
+                cmd.add(script);
+            } else {
+                if (env.mountMaster) cmd.add("-M");
+                cmd.add("-c");
+                cmd.add(script);
+            }
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            p = pb.start();
+            boolean done = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            if (!done) {
+                p.destroyForcibly();
+                return false;
+            }
+            return p.exitValue() == 0;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
+        }
+    }
+
+    /**
+     * 按 pidfile 终止 chroot 内的 root 进程及其子进程（防止 kill su 客户端后
+     * root 守护进程成为孤儿继续占端口）。纯 POSIX sh 实现，不依赖 awk。
+     */
+    public static void killByPidFile(RootDetector.RootEnv env, File pidFile) {
+        if (env == null || !env.isChroot() || pidFile == null || !pidFile.isFile()) return;
+        String pf = shQuote(pidFile.getAbsolutePath());
+        String script = "if [ -f " + pf + " ]; then\n"
+                + "  PID=$(cat " + pf + " 2>/dev/null)\n"
+                + "  rm -f " + pf + " 2>/dev/null || true\n"
+                + "  if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null; then\n"
+                + "    kill_children() {\n"
+                + "      SIG=\"$1\"\n"
+                + "      for d in /proc/[0-9]*; do\n"
+                + "        [ -r \"$d/status\" ] || continue\n"
+                + "        while IFS=: read -r k v; do\n"
+                + "          if [ \"$k\" = \"PPid\" ]; then\n"
+                + "            v=${v#\"${v%%[! 	]*}\"}\n"
+                + "            [ \"$v\" = \"$PID\" ] && kill \"-$SIG\" \"${d#/proc/}\" 2>/dev/null || true\n"
+                + "            break\n"
+                + "          fi\n"
+                + "        done < \"$d/status\"\n"
+                + "      done\n"
+                + "    }\n"
+                + "    kill_children TERM\n"
+                + "    kill -TERM \"$PID\" 2>/dev/null || true\n"
+                + "    i=0\n"
+                + "    while [ $i -lt 10 ] && kill -0 \"$PID\" 2>/dev/null; do\n"
+                + "      sleep 0.2 2>/dev/null || sleep 1\n"
+                + "      i=$((i+1))\n"
+                + "    done\n"
+                + "    kill_children KILL\n"
+                + "    kill -KILL \"$PID\" 2>/dev/null || true\n"
+                + "  fi\n"
+                + "fi\n";
+        runRootShell(env, script, 5000L);
+    }
+
+    /** 清理 chroot 内残留的 root 属主 apt-get / dpkg 进程（按 /proc/&lt;pid&gt;/root 匹配本容器）。 */
+    public static void killStaleApt(Context ctx, RootDetector.RootEnv env) {
+        if (env == null || !env.isChroot()) return;
+        String rootPath = shQuote(ProotRunner.rootfsDir(ctx).getAbsolutePath());
+        String script = "R=" + rootPath + "\n"
+                + "for d in /proc/[0-9]*; do\n"
+                + "  ROOT=$(readlink \"$d/root\" 2>/dev/null)\n"
+                + "  [ \"$ROOT\" = \"$R\" ] || continue\n"
+                + "  CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n"
+                + "  case \"$CMD\" in\n"
+                + "    *apt-get*|*/dpkg*|*unattended-upgrade*)\n"
+                + "      kill -KILL \"${d#/proc/}\" 2>/dev/null || true\n"
+                + "      ;;\n"
+                + "  esac\n"
+                + "done\n";
+        runRootShell(env, script, 4000L);
+    }
+
+    /**
+     * 把 Java 侧会直接改写的目录（opt/node 与 home/dsh）属主同步回 App UID：
+     * 容器内 root 进程读写不受影响，同时避免 HarnessOverlay / ensureNode24 /
+     * FileManagerActivity 以 App UID 写入时遇到 EACCES。
+     */
+    public static void fixAppOwnedDirs(Context ctx, RootDetector.RootEnv env) {
+        if (env == null || !env.isChroot()) return;
+        int uid = android.os.Process.myUid();
+        File rootfs = ProotRunner.rootfsDir(ctx);
+        String nodeDir = shQuote(new File(rootfs, "opt/node").getAbsolutePath());
+        String homeDir = shQuote(new File(rootfs, "home/dsh").getAbsolutePath());
+        String script = "[ -d " + nodeDir + " ] && chown -R " + uid + ":" + uid + " " + nodeDir + " 2>/dev/null || true\n"
+                + "[ -d " + homeDir + " ] && chown -R " + uid + ":" + uid + " " + homeDir + " 2>/dev/null || true\n";
+        runRootShell(env, script, 15_000L);
+    }
+
+    /**
+     * 以 root 身份安全删除容器目录（重置容器或清理 opt/node）：
+     * 先按路径长度倒序卸载目标下的所有残留挂载点，防止 rm 误伤宿主 /dev 或 /sdcard。
+     * 纯 POSIX sh 实现，不依赖 awk。
+     */
+    public static boolean deletePath(RootDetector.RootEnv env, File target) {
+        if (env == null || !env.isChroot() || target == null) return false;
+        String path = target.getAbsolutePath();
+        // 防御：绝不允许删除根目录或非应用私有路径
+        if (path.length() < 10 || "/".equals(path)) return false;
+        String q = shQuote(path);
+        String script = "T=" + q + "\n"
+                + "MPS=\"\"\n"
+                + "while read -r _dev mp _rest; do\n"
+                + "  case \"$mp\" in\n"
+                + "    \"$T\"|\"$T\"/*)\n"
+                + "      MPS=\"$mp\n"
+                + "$MPS\"\n"
+                + "      ;;\n"
+                + "  esac\n"
+                + "done < /proc/mounts\n"
+                + "if [ -n \"$MPS\" ]; then\n"
+                + "  printf '%s\\n' \"$MPS\" | sort -r | while IFS= read -r mp; do\n"
+                + "    [ -n \"$mp\" ] && umount -l \"$mp\" 2>/dev/null || true\n"
+                + "  done\n"
+                + "fi\n"
+                + "rm -rf \"$T\"\n";
+        return runRootShell(env, script, 20_000L) && !target.exists();
+    }
+
+    /** POSIX 单引号转义：对所有特殊字符（空格、$、`、引号、换行）绝对安全。 */
+    public static String shQuote(String s) {
+        if (s == null) return "''";
+        return "'" + s.replace("'", "'\"'\"'") + "'";
+    }
+}

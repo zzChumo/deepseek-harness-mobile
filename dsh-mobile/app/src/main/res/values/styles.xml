@@ -15,4 +15,13 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:colorAccent">@color/ds_primary</item>
     </style>
+
+    <!-- 标准 Material 3 主题（Android 12+ 由 DynamicColors 自动注入 Material You 壁纸取色） -->
+    <style name="Theme.Harness.M3" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/ds_primary</item>
+        <item name="colorOnPrimary">@android:color/white</item>
+        <item name="android:statusBarColor">?attr/colorSurface</item>
+        <item name="android:navigationBarColor">?attr/colorSurface</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
 </resources>

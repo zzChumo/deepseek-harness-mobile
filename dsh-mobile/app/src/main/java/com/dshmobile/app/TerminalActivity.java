@@ -142,28 +142,33 @@ public class TerminalActivity extends Activity {
 
     private void startShell() {
         stopShell();
-        if (!ProotRunner.prootBin(this).isFile() || !ProotRunner.rootfsDir(this).isDirectory()) {
+        if (!ProotRunner.isContainerReady(this)) {
             append("容器尚未安装，请先完成初始化。\n");
             return;
         }
         try {
-            shell = ProotRunner.execPiped(this, Arrays.asList("/bin/bash", "--noprofile", "--norc"));
+            shell = ProotRunner.execPiped(this, Arrays.asList("/bin/bash", "--noprofile", "--norc"), "dsh-term");
             stdin = shell.getOutputStream();
             Process p = shell;
             new Thread(() -> readLoop(p), "dsh-term-read").start();
-            append("已连接容器 shell（工作目录 /home/dsh；命令卡死可点「重启」中断）\n");
+            append("已连接容器 shell（" + RootDetector.get().shortLabel()
+                    + " · 工作目录 /home/dsh；命令卡死可点「重启」中断）\n");
         } catch (IOException e) {
             append("启动 shell 失败: " + e.getMessage() + "\n");
         }
     }
 
     private void stopShell() {
-        if (shell != null) {
-            // proot 带 --kill-on-exit，destroy 后容器内进程树一并退出
-            shell.destroy();
-            shell = null;
-        }
+        final Process p = shell;
+        shell = null;
         stdin = null;
+        if (p != null) {
+            Thread stopper = new Thread(
+                    () -> ProotRunner.destroyProcess(this, p, "dsh-term"),
+                    "dsh-term-stop");
+            stopper.setDaemon(true);
+            stopper.start();
+        }
     }
 
     private void readLoop(Process p) {

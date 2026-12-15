@@ -148,6 +148,7 @@ public final class BootstrapInstaller {
                     installer.prefs.getNpmRegistry()), 0, 0);
             installer.runInContainer(Arrays.asList("/opt/node/bin/npm", "install", "-g",
                     "@deepseek-ai/dsh@" + targetVersion), 0, 0);
+            ProotRunner.fixAppOwnedDirs(ctx);
         } catch (Exception e) {
             appendLog(logFile, "[harness] 对齐失败（继续用容器内现有版本）: " + e);
             return false;
@@ -202,7 +203,7 @@ public final class BootstrapInstaller {
         download(nodeUrl, nodeTar, 45, 65);
         checkCancelled();
         stage("解压 Node.js 24", 66);
-        deleteRecursively(new File(rootfs, "opt/node"));
+        ProotRunner.deletePath(ctx, new File(rootfs, "opt/node"));
         //noinspection ResultOfMethodCallIgnored
         new File(rootfs, "opt/node").mkdirs();
         extractTar(nodeTar, new File(rootfs, "opt/node"), false, 1);
@@ -212,6 +213,9 @@ public final class BootstrapInstaller {
     /** 执行完整安装流程。 */
     public void run() {
         try {
+            RootDetector.RootEnv rootEnv = RootDetector.detectFresh();
+            log("容器运行模式: " + rootEnv.summary());
+
             File base = ProotRunner.baseDir(ctx);
             File dl = new File(base, "dl");
             //noinspection ResultOfMethodCallIgnored
@@ -244,59 +248,64 @@ public final class BootstrapInstaller {
                 log("rootfs 已存在，跳过");
             }
 
-            // 2. proot（含 loader：proot 启动任何 ELF 都需要它，编译内置路径指向
-            //    Termux 私有目录，跨 uid 读取即 EACCES，必须随包提取并设 PROOT_LOADER）
+            // 2. proot（无 root 时的兜底后端；chroot 模式下同样尝试预装以便丢失 root 后无缝回退，
+            //    但如果 Termux 源异常且当前处于 chroot 模式，不阻断安装流程）
             File proot = ProotRunner.prootBin(ctx);
             File loader = new File(base, "loader");
-            if (!proot.isFile() || !loader.isFile()) {
-                stage("下载 proot", 32);
-                String debUrl = resolveTermuxDeb(PROOT_POOL, "proot_");
-                log("proot 包: " + debUrl);
-                File deb = new File(dl, "proot.deb");
-                download(debUrl, deb, 32, 40);
-                checkCancelled();
-                stage("提取 proot", 41);
-                extractProotFromDeb(deb, base);
-                //noinspection ResultOfMethodCallIgnored
-                proot.setExecutable(true, true);
-                //noinspection ResultOfMethodCallIgnored
-                loader.setExecutable(true, true);
-                //noinspection ResultOfMethodCallIgnored
-                new File(base, "loader32").setExecutable(true, true);
-                log("proot 与 loader 就绪");
-            } else {
-                log("proot 已存在，跳过");
-            }
-            // 16KB 页设备上核对 proot/loader 的 ELF 对齐是否达标（Termux 新构建应为 16384）
-            if (pageSize == 16384) {
-                long align = elfMaxAlign(proot);
-                log("proot ELF 对齐: " + align);
-                if (align >= 0 && align < 16384) {
-                    log("⚠ proot 二进制未按 16KB 对齐，在此设备上无法运行，请反馈此日志。");
+            try {
+                if (!proot.isFile() || !loader.isFile()) {
+                    stage("下载 proot", 32);
+                    String debUrl = resolveTermuxDeb(PROOT_POOL, "proot_");
+                    log("proot 包: " + debUrl);
+                    File deb = new File(dl, "proot.deb");
+                    download(debUrl, deb, 32, 40);
+                    checkCancelled();
+                    stage("提取 proot", 41);
+                    extractProotFromDeb(deb, base);
+                    //noinspection ResultOfMethodCallIgnored
+                    proot.setExecutable(true, true);
+                    //noinspection ResultOfMethodCallIgnored
+                    loader.setExecutable(true, true);
+                    //noinspection ResultOfMethodCallIgnored
+                    new File(base, "loader32").setExecutable(true, true);
+                    log("proot 与 loader 就绪");
+                } else {
+                    log("proot 已存在，跳过");
                 }
-            }
+                // 16KB 页设备上核对 proot/loader 的 ELF 对齐是否达标（Termux 新构建应为 16384）
+                if (pageSize == 16384 && proot.isFile()) {
+                    long align = elfMaxAlign(proot);
+                    log("proot ELF 对齐: " + align);
+                    if (align >= 0 && align < 16384) {
+                        log("⚠ proot 二进制未按 16KB 对齐，在此设备上无法运行，请反馈此日志。");
+                    }
+                }
 
-            // 2b. proot 依赖库（Termux proot 动态链接 libtalloc.so.2 / libandroid-shmem.so）
-            File libDir = new File(base, "lib");
-            File tallocSo = new File(libDir, "libtalloc.so.2");
-            if (!tallocSo.isFile()) {
-                stage("下载 proot 依赖库", 42);
-                //noinspection ResultOfMethodCallIgnored
-                libDir.mkdirs();
-                String tallocUrl = resolveTermuxDeb(LIBTALLOC_POOL, "libtalloc_");
-                log("libtalloc 包: " + tallocUrl);
-                File tallocDeb = new File(dl, "libtalloc.deb");
-                download(tallocUrl, tallocDeb, 42, 43);
-                extractLibsFromDeb(tallocDeb, libDir);
-                checkCancelled();
-                String shmemUrl = resolveTermuxDeb(LIBANDROID_SHMEM_POOL, "libandroid-shmem_");
-                log("libandroid-shmem 包: " + shmemUrl);
-                File shmemDeb = new File(dl, "libandroid-shmem.deb");
-                download(shmemUrl, shmemDeb, 43, 44);
-                extractLibsFromDeb(shmemDeb, libDir);
-                log("proot 依赖库就绪");
-            } else {
-                log("proot 依赖库已存在，跳过");
+                // 2b. proot 依赖库（Termux proot 动态链接 libtalloc.so.2 / libandroid-shmem.so）
+                File libDir = new File(base, "lib");
+                File tallocSo = new File(libDir, "libtalloc.so.2");
+                if (!tallocSo.isFile()) {
+                    stage("下载 proot 依赖库", 42);
+                    //noinspection ResultOfMethodCallIgnored
+                    libDir.mkdirs();
+                    String tallocUrl = resolveTermuxDeb(LIBTALLOC_POOL, "libtalloc_");
+                    log("libtalloc 包: " + tallocUrl);
+                    File tallocDeb = new File(dl, "libtalloc.deb");
+                    download(tallocUrl, tallocDeb, 42, 43);
+                    extractLibsFromDeb(tallocDeb, libDir);
+                    checkCancelled();
+                    String shmemUrl = resolveTermuxDeb(LIBANDROID_SHMEM_POOL, "libandroid-shmem_");
+                    log("libandroid-shmem 包: " + shmemUrl);
+                    File shmemDeb = new File(dl, "libandroid-shmem.deb");
+                    download(shmemUrl, shmemDeb, 43, 44);
+                    extractLibsFromDeb(shmemDeb, libDir);
+                    log("proot 依赖库就绪");
+                } else {
+                    log("proot 依赖库已存在，跳过");
+                }
+            } catch (Exception e) {
+                if (cancelled || !rootEnv.isChroot()) throw e;
+                log("⚠ proot 回退组件安装失败（当前使用 chroot，已忽略）: " + e.getMessage());
             }
 
             // 3. Node.js -> rootfs/opt/node；dsh 0.2.2 起要求 Node >=24.9。
@@ -369,7 +378,7 @@ public final class BootstrapInstaller {
                 if (stale != null) {
                     for (File f : stale) {
                         if (f.getName().equals("dsh") || f.getName().startsWith(".dsh-")) {
-                            deleteRecursively(f);
+                            ProotRunner.deletePath(ctx, f);
                         }
                     }
                 }
@@ -377,6 +386,7 @@ public final class BootstrapInstaller {
                         prefs.getNpmRegistry()), 83, 85);
                 checkCancelled();
                 runInContainer(Arrays.asList("/opt/node/bin/npm", "install", "-g", spec), 85, 96);
+                ProotRunner.fixAppOwnedDirs(ctx);
             } else {
                 log("dsh 已安装且版本一致（" + installedVersion + "），跳过");
             }
@@ -404,6 +414,7 @@ public final class BootstrapInstaller {
                     if (!NodePtyFixer.fix(ctx, installLog)) {
                         throw new IOException("node-pty 原生模块重建失败，请到设置查看日志");
                     }
+                    ProotRunner.fixAppOwnedDirs(ctx);
                     log("node-pty 原生模块就绪");
                 }
             }
@@ -510,6 +521,18 @@ public final class BootstrapInstaller {
                 + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-updates main restricted universe multiverse\n"
                 + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-security main restricted universe multiverse\n";
         Files.write(new File(sources, "sources.list").toPath(), list.getBytes(StandardCharsets.UTF_8));
+        // chroot 模式下 apt 默认降权到 _apt 用户，Android 内核 CONFIG_ANDROID_PARANOID_NETWORK
+        // 会拒绝非 root / 非 aid_inet 用户的 socket/DNS，导致 apt update 报 Temporary failure resolving
+        File aptConfD = new File(sources, "apt.conf.d");
+        //noinspection ResultOfMethodCallIgnored
+        aptConfD.mkdirs();
+        Files.write(new File(aptConfD, "99dsh-no-sandbox").toPath(),
+                "APT::Sandbox::User \"root\";\n".getBytes(StandardCharsets.UTF_8));
+        File hosts = new File(etc, "hosts");
+        if (!hosts.isFile()) {
+            Files.write(hosts.toPath(),
+                    "127.0.0.1 localhost\n::1 localhost\n".getBytes(StandardCharsets.UTF_8));
+        }
         //noinspection ResultOfMethodCallIgnored
         new File(rootfs, "mnt/sd").mkdirs();
         //noinspection ResultOfMethodCallIgnored
@@ -569,6 +592,9 @@ public final class BootstrapInstaller {
      * 尚未启动任何 apt 进程，匹配到的必然是残留。
      */
     private void killStaleAptProcesses() {
+        if (ProotRunner.isChrootMode()) {
+            ChrootRunner.killStaleApt(ctx, RootDetector.get());
+        }
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int myUid = android.os.Process.myUid();

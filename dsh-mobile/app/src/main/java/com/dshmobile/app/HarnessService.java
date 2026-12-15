@@ -31,8 +31,6 @@ public class HarnessService extends Service {
     private static Process process;
     private static Process sshdProcess;
     private static boolean running;
-    /** dsh web 启动时打印的带 token 认证 URL（当前进程），供 WebView 首登。 */
-    private static volatile String webAuthUrl;
     /** pump 线程本进程内检测到的加载失败插件包名（供退出后隔离）。 */
     private volatile String brokenPlugin;
     /** 已隔离过的插件，避免同一插件反复触发隔离-重启循环。 */
@@ -46,11 +44,6 @@ public class HarnessService extends Service {
 
     public static boolean isRunning() {
         return running && process != null && process.isAlive();
-    }
-
-    /** @return 当前 dsh web 的认证 URL；尚未打印或不匹配当前端口时为 null。 */
-    public static String getWebAuthUrl() {
-        return webAuthUrl;
     }
 
     public static void startService(Context ctx) {
@@ -102,11 +95,14 @@ public class HarnessService extends Service {
         int restarts = 0;
         while (wantRun) {
             File log = new File(ProotRunner.baseDir(this), "dsh-web.log");
+            RootDetector.RootEnv env = RootDetector.get();
+            appendServiceLog(log, "runtime", env.summary());
             // 启动前自检 node-pty：pty.node 缺失时 dsh web 必崩（plugin tree
             // failed to load），先就地修复再启动，避免无意义的崩溃-重启循环
             if (NodePtyFixer.needsFix(ProotRunner.rootfsDir(this))) {
                 updateNotification("正在修复 node-pty 原生模块…");
                 boolean fixed = NodePtyFixer.fix(this, log);
+                if (fixed) ProotRunner.fixAppOwnedDirs(this);
                 updateNotification(fixed
                         ? "node-pty 修复完成，正在启动…"
                         : "node-pty 修复失败，请到设置查看日志");
@@ -116,14 +112,13 @@ public class HarnessService extends Service {
             ensureHarnessOverlay(log);
             final int port = prefs.getPort();
             try {
-                updateNotification("DeepSeek Harness 运行中 · 端口 " + port);
+                updateNotification("DeepSeek Harness 运行中（" + env.shortLabel() + "）· 端口 " + port);
                 // 先起 Web：容器 SSH 要 apt 装 openssh，网络差时可能耗时数十秒甚至
                 // 失败重试，绝不能挡在 Web 关键路径前（否则界面迟迟进不去）。
-                webAuthUrl = null;
                 process = ProotRunner.startWeb(this, port);
                 running = true;
                 final Process p = process;
-                Thread pump = new Thread(() -> pumpWebOutput(p, log, port), "dsh-web-log");
+                Thread pump = new Thread(() -> pumpWebOutput(p, log), "dsh-web-log");
                 pump.setDaemon(true);
                 pump.start();
                 startSshdAsync(prefs);
@@ -172,11 +167,10 @@ public class HarnessService extends Service {
     }
 
     /**
-     * 实时吞掉 dsh web 的 stdout：逐行写入日志，并抓取带 token 的认证 URL。
-     * 用管道而非文件重定向解析日志，既避免文件 flush 延迟/旧进程残留 token，
-     * 也让 MainActivity 能立刻拿到当前进程的认证 URL。
+     * 实时吞掉 dsh web 的 stdout：逐行写入日志，并检查插件加载失败。
+     * 用管道而非文件重定向，避免子进程 stdout 阻塞。
      */
-    private void pumpWebOutput(Process p, File log, int port) {
+    private void pumpWebOutput(Process p, File log) {
         java.io.FileWriter w = null;
         try {
             w = new java.io.FileWriter(log, true);
@@ -196,8 +190,6 @@ public class HarnessService extends Service {
                         // 单行写失败忽略，继续读
                     }
                 }
-                String auth = ProotRunner.extractAuthUrl(line, port);
-                if (auth != null) webAuthUrl = auth;
                 // dsh 0.1.5 插件加载失败会整树失败：
                 //   failed to import loader entry <id> (<pkg>): ...
                 // 记下包名，进程退出后隔离它。
@@ -279,17 +271,18 @@ public class HarnessService extends Service {
             }
             if (!HarnessOverlay.needsApply(rootfs, overlayDir)) return;
             updateNotification("正在应用本仓库补丁包…");
-            appendServiceLog(logFile, HarnessOverlay.apply(rootfs, overlayDir));
+            ProotRunner.fixAppOwnedDirs(this);
+            appendServiceLog(logFile, "harness-overlay", HarnessOverlay.apply(rootfs, overlayDir));
         } catch (Exception e) {
-            appendServiceLog(logFile, "harness 覆盖层自愈失败（继续使用上游 npm 包）: " + e);
+            appendServiceLog(logFile, "harness-overlay", "harness 覆盖层自愈失败（继续使用上游 npm 包）: " + e);
         }
     }
 
     /** 追加一段摘要到服务日志文件；写日志失败不影响服务启动。 */
-    private static void appendServiceLog(File logFile, String text) {
+    private static void appendServiceLog(File logFile, String tag, String text) {
         try {
             java.nio.file.Files.write(logFile.toPath(),
-                    ("\n[harness-overlay] " + text + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    ("\n[" + tag + "] " + text + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8),
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
         } catch (Exception ignored) {
             // 日志不可写（磁盘满/权限）不该阻断服务启动；覆盖结果本身已经写在
@@ -324,26 +317,12 @@ public class HarnessService extends Service {
         // 状态先置 false：设置页/按钮立即反映"已停止"，
         // 不必等强杀兜底（最长 3s）走完
         running = false;
-        webAuthUrl = null;
         Process p = process;
-        if (p != null) {
-            p.destroy();
-            try {
-                // 有界等待：容器卡住不退时不能无限阻塞（调用方可能在主线程）
-                if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
-                    p.destroyForcibly();
-                }
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-                p.destroyForcibly();
-            }
-        }
+        process = null;
+        ProotRunner.destroyProcess(this, p, "dsh-web");
         Process s = sshdProcess;
         sshdProcess = null;
-        if (s != null) {
-            s.destroy();
-            s.destroyForcibly();
-        }
+        ProotRunner.destroyProcess(this, s, "dsh-sshd");
         running = false;
     }
 
