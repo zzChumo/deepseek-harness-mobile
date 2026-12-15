@@ -42,11 +42,12 @@ public class SettingsActivity extends AppCompatActivity {
     private LinearLayout list;
     private int colorPrimary;
     private int colorSurface;
-    private int colorSurfaceContainerLow;
+    private int colorSurfaceContainerHighest;
     private int colorOnSurface;
     private int colorOnSurfaceVariant;
     private int colorOutlineVariant;
     private int colorError;
+    private int colorOnError;
     private int selectableBgResId;
 
     @Override
@@ -64,8 +65,8 @@ public class SettingsActivity extends AppCompatActivity {
                 this, com.google.android.material.R.attr.colorPrimary, Ui.PRIMARY);
         colorSurface = MaterialColors.getColor(
                 this, com.google.android.material.R.attr.colorSurface, Ui.bg(this));
-        colorSurfaceContainerLow = MaterialColors.getColor(
-                this, com.google.android.material.R.attr.colorSurfaceContainerLow, colorSurface);
+        colorSurfaceContainerHighest = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorSurfaceContainerHighest, colorSurface);
         colorOnSurface = MaterialColors.getColor(
                 this, com.google.android.material.R.attr.colorOnSurface, Ui.text(this));
         colorOnSurfaceVariant = MaterialColors.getColor(
@@ -74,6 +75,8 @@ public class SettingsActivity extends AppCompatActivity {
                 this, com.google.android.material.R.attr.colorOutlineVariant, Ui.border(this));
         colorError = MaterialColors.getColor(
                 this, com.google.android.material.R.attr.colorError, Color.parseColor("#B3261E"));
+        colorOnError = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorOnError, Color.WHITE);
         TypedValue out = new TypedValue();
         getTheme().resolveAttribute(android.R.attr.selectableItemBackground, out, true);
         selectableBgResId = out.resourceId;
@@ -95,6 +98,7 @@ public class SettingsActivity extends AppCompatActivity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(colorSurface);
+        Ui.applySystemBarInsets(root);
 
         MaterialToolbar toolbar = new MaterialToolbar(this);
         toolbar.setTitle("设置");
@@ -192,8 +196,7 @@ public class SettingsActivity extends AppCompatActivity {
         LinearLayout.LayoutParams tbp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         btnRow.addView(toggle, tbp);
-        MaterialButton restart = new MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        MaterialButton restart = new MaterialButton(this);
         restart.setText("重启服务");
         restart.setOnClickListener(v -> {
             HarnessService.stopService(this);
@@ -292,26 +295,25 @@ public class SettingsActivity extends AppCompatActivity {
 
         // ---- 维护 ----
         addHeader("维护");
-        MaterialButton fmBtn = tonalButton("文件管理器（传入/导出）");
+        MaterialButton fmBtn = filledButton("文件管理器（传入/导出）");
         fmBtn.setOnClickListener(v -> startActivity(new Intent(this, FileManagerActivity.class)));
         list.addView(fmBtn, btnLp());
-        MaterialButton termBtn = tonalButton("打开容器终端");
+        MaterialButton termBtn = filledButton("打开容器终端");
         termBtn.setOnClickListener(v -> startActivity(new Intent(this, TerminalActivity.class)));
         list.addView(termBtn, btnLp());
-        MaterialButton logBtn = tonalButton("查看运行日志");
+        MaterialButton logBtn = filledButton("查看运行日志");
         logBtn.setOnClickListener(v -> showLog("dsh-web.log"));
         list.addView(logBtn, btnLp());
-        MaterialButton installLogBtn = tonalButton("查看安装日志");
+        MaterialButton installLogBtn = filledButton("查看安装日志");
         installLogBtn.setOnClickListener(v -> showLog("install.log"));
         list.addView(installLogBtn, btnLp());
 
-        MaterialButton resetBtn = new MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        MaterialButton resetBtn = new MaterialButton(this);
         resetBtn.setText("重置容器（删除全部数据）");
-        resetBtn.setTextColor(colorError);
-        resetBtn.setStrokeColor(ColorStateList.valueOf(colorError));
+        resetBtn.setBackgroundTintList(ColorStateList.valueOf(colorError));
+        resetBtn.setTextColor(colorOnError);
         resetBtn.setRippleColor(ColorStateList.valueOf(
-                MaterialColors.layer(colorSurface, colorError, 0.12f)));
+                MaterialColors.layer(colorError, colorOnError, 0.16f)));
         resetBtn.setOnClickListener(v -> new MaterialAlertDialogBuilder(this)
                 .setTitle("重置容器")
                 .setMessage("将删除 Ubuntu 容器及其中全部数据，下次启动重新安装。确定？")
@@ -447,7 +449,7 @@ public class SettingsActivity extends AppCompatActivity {
 
     private void editText(String title, String current, OnText cb) {
         TextInputLayout til = new TextInputLayout(
-                this, null, com.google.android.material.R.attr.textInputOutlinedStyle);
+                this, null, com.google.android.material.R.attr.textInputFilledStyle);
         til.setHint(title);
         TextInputEditText et = new TextInputEditText(til.getContext());
         et.setText(current);
@@ -487,12 +489,11 @@ public class SettingsActivity extends AppCompatActivity {
 
     private LinearLayout addCard() {
         MaterialCardView card = new MaterialCardView(
-                this, null, com.google.android.material.R.attr.materialCardViewOutlinedStyle);
+                this, null, com.google.android.material.R.attr.materialCardViewFilledStyle);
         card.setRadius(Ui.dp(this, 16));
         card.setCardElevation(0f);
-        card.setStrokeWidth(Ui.dp(this, 1));
-        card.setStrokeColor(colorOutlineVariant);
-        card.setCardBackgroundColor(colorSurfaceContainerLow);
+        card.setStrokeWidth(0);
+        card.setCardBackgroundColor(colorSurfaceContainerHighest);
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
         card.addView(inner, Ui.matchWrap());
@@ -535,9 +536,8 @@ public class SettingsActivity extends AppCompatActivity {
         parent.addView(row, Ui.matchWrap());
     }
 
-    private MaterialButton tonalButton(String text) {
-        MaterialButton b = new MaterialButton(
-                this, null, R.attr.harnessTonalButtonStyle);
+    private MaterialButton filledButton(String text) {
+        MaterialButton b = new MaterialButton(this);
         b.setText(text);
         return b;
     }

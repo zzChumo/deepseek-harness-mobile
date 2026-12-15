@@ -282,6 +282,10 @@ public final class HarnessOverlay {
         File staging = new File(parent, destination.getName() + ".dsh-overlay.tmp");
         try {
             copy(source, staging);
+            // Android 应用进程默认 umask 0077，显式补齐 group/other 读权限（0644），
+            // 确保 chroot 下非 App UID 进程同样可读
+            //noinspection ResultOfMethodCallIgnored
+            staging.setReadable(true, false);
             Files.move(staging.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING);
             return true;
         } catch (IOException e) {

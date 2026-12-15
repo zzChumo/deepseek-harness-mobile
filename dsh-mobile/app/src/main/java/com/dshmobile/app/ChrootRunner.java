@@ -29,6 +29,175 @@ import java.util.concurrent.TimeUnit;
 public final class ChrootRunner {
 
     private static final String SCRIPT_NAME = "chroot-exec.sh";
+    private static final String MIGRATE_L2S_SCRIPT_NAME = "dsh-migrate-l2s.cjs";
+    private static final String L2S_MARKER_NAME = ".l2s-migrated";
+
+    /**
+     * 将旧版 proot --link2symlink 产生的宿主绝对路径/二跳 .l2s.* 符号链接在真 chroot 内
+     * 实体化为真实硬链接/普通文件。
+     *
+     * <p>必须先全局扫描全部分区根目录再修改，否则跨目录引用（如 profiles/web/node_modules
+     * 与 .local/share/pnpm/store、attachments/v1/objects 与 tmp）会被提前移走 backing 文件。
+     */
+    static final String MIGRATE_L2S_SCRIPT =
+            "'use strict';\n"
+                    + "const fs = require('fs');\n"
+                    + "const path = require('path');\n"
+                    + "const rawPrefix = (process.argv[2] || '').replace(/\\/+$/, '');\n"
+                    + "if (!rawPrefix || !rawPrefix.startsWith('/')) process.exit(0);\n"
+                    + "const scanRoots = process.argv.length > 3\n"
+                    + "  ? process.argv.slice(3)\n"
+                    + "  : ['/home/dsh', '/opt/node', '/usr', '/var', '/etc'];\n"
+                    + "const prefixes = [rawPrefix];\n"
+                    + "if (rawPrefix.startsWith('/data/user/0/')) {\n"
+                    + "  prefixes.push('/data/data/' + rawPrefix.slice('/data/user/0/'.length));\n"
+                    + "} else if (rawPrefix.startsWith('/data/data/')) {\n"
+                    + "  prefixes.push('/data/user/0/' + rawPrefix.slice('/data/data/'.length));\n"
+                    + "}\n"
+                    + "function stripPrefix(target) {\n"
+                    + "  for (const p of prefixes) {\n"
+                    + "    if (target === p) return '/';\n"
+                    + "    if (target.startsWith(p + '/')) return target.slice(p.length);\n"
+                    + "  }\n"
+                    + "  return null;\n"
+                    + "}\n"
+                    + "function isL2sTarget(target) {\n"
+                    + "  return stripPrefix(target) !== null\n"
+                    + "    || target.includes('/.l2s.')\n"
+                    + "    || path.basename(target).startsWith('.l2s.');\n"
+                    + "}\n"
+                    + "function resolveStep(linkPath, target) {\n"
+                    + "  const stripped = stripPrefix(target);\n"
+                    + "  if (stripped !== null) return path.normalize(stripped);\n"
+                    + "  if (target.startsWith('/')) return path.normalize(target);\n"
+                    + "  return path.resolve(path.dirname(linkPath), target);\n"
+                    + "}\n"
+                    + "const SKIP_PATHS = new Set([\n"
+                    + "  '/home/dsh/sd', '/home/dsh/shared', '/dev', '/proc', '/sys', '/mnt', '/tmp',\n"
+                    + "]);\n"
+                    + "let rootDev;\n"
+                    + "try {\n"
+                    + "  rootDev = fs.lstatSync(process.argv.length > 3 ? scanRoots[0] : '/').dev;\n"
+                    + "} catch (_) {\n"
+                    + "  process.exit(0);\n"
+                    + "}\n"
+                    + "const byBacking = new Map();\n"
+                    + "const metaLinks = [];\n"
+                    + "let unresolved = 0;\n"
+                    + "function resolveBacking(startLink, firstTarget) {\n"
+                    + "  let cur = resolveStep(startLink, firstTarget);\n"
+                    + "  for (let hop = 0; hop < 8; hop++) {\n"
+                    + "    let st;\n"
+                    + "    try { st = fs.lstatSync(cur); } catch (_) { return null; }\n"
+                    + "    if (st.isSymbolicLink()) {\n"
+                    + "      let nextTarget;\n"
+                    + "      try { nextTarget = fs.readlinkSync(cur); } catch (_) { return null; }\n"
+                    + "      cur = resolveStep(cur, nextTarget);\n"
+                    + "      continue;\n"
+                    + "    }\n"
+                    + "    if (st.isFile() && st.dev === rootDev) return cur;\n"
+                    + "    return null;\n"
+                    + "  }\n"
+                    + "  return null;\n"
+                    + "}\n"
+                    + "const stack = [];\n"
+                    + "for (const r of scanRoots) {\n"
+                    + "  try {\n"
+                    + "    const st = fs.lstatSync(r);\n"
+                    + "    if (st.isDirectory() && st.dev === rootDev) stack.push(r);\n"
+                    + "  } catch (_) {}\n"
+                    + "}\n"
+                    + "while (stack.length > 0) {\n"
+                    + "  const dir = stack.pop();\n"
+                    + "  if (SKIP_PATHS.has(dir)) continue;\n"
+                    + "  let entries;\n"
+                    + "  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { continue; }\n"
+                    + "  for (const ent of entries) {\n"
+                    + "    const full = dir === '/' ? '/' + ent.name : dir + '/' + ent.name;\n"
+                    + "    if (ent.isDirectory()) {\n"
+                    + "      if (SKIP_PATHS.has(full)) continue;\n"
+                    + "      try {\n"
+                    + "        if (fs.lstatSync(full).dev === rootDev) stack.push(full);\n"
+                    + "      } catch (_) {}\n"
+                    + "    } else if (ent.isSymbolicLink()) {\n"
+                    + "      let target;\n"
+                    + "      try { target = fs.readlinkSync(full); } catch (_) { continue; }\n"
+                    + "      const isMeta = ent.name.startsWith('.l2s.');\n"
+                    + "      if (!isMeta && !isL2sTarget(target)) continue;\n"
+                    + "      const backing = resolveBacking(full, target);\n"
+                    + "      if (!backing) { unresolved++; continue; }\n"
+                    + "      if (isMeta) {\n"
+                    + "        metaLinks.push({ linkPath: full, backingPath: backing });\n"
+                    + "      } else {\n"
+                    + "        let arr = byBacking.get(backing);\n"
+                    + "        if (!arr) { arr = []; byBacking.set(backing, arr); }\n"
+                    + "        arr.push(full);\n"
+                    + "      }\n"
+                    + "    }\n"
+                    + "  }\n"
+                    + "}\n"
+                    + "let seq = 0, linked = 0, copied = 0, renamed = 0, errors = 0;\n"
+                    + "const migratedBackings = new Set();\n"
+                    + "function linkOrCopyReplace(backing, dest, st) {\n"
+                    + "  const tmp = path.join(path.dirname(dest), '.dsh-l2s-tmp-' + process.pid + '-' + (seq++));\n"
+                    + "  try {\n"
+                    + "    try {\n"
+                    + "      fs.linkSync(backing, tmp);\n"
+                    + "      linked++;\n"
+                    + "    } catch (_) {\n"
+                    + "      fs.copyFileSync(backing, tmp);\n"
+                    + "      try { fs.chmodSync(tmp, st.mode & 0o7777); } catch (_) {}\n"
+                    + "      try { fs.chownSync(tmp, st.uid, st.gid); } catch (_) {}\n"
+                    + "      try { fs.utimesSync(tmp, st.atime, st.mtime); } catch (_) {}\n"
+                    + "      copied++;\n"
+                    + "    }\n"
+                    + "    fs.renameSync(tmp, dest);\n"
+                    + "    return true;\n"
+                    + "  } catch (_) {\n"
+                    + "    try { fs.unlinkSync(tmp); } catch (_) {}\n"
+                    + "    errors++;\n"
+                    + "    return false;\n"
+                    + "  }\n"
+                    + "}\n"
+                    + "for (const [backing, realPaths] of byBacking.entries()) {\n"
+                    + "  let st;\n"
+                    + "  try {\n"
+                    + "    st = fs.lstatSync(backing);\n"
+                    + "    if (!st.isFile()) continue;\n"
+                    + "  } catch (_) {\n"
+                    + "    unresolved += realPaths.length;\n"
+                    + "    continue;\n"
+                    + "  }\n"
+                    + "  let allOk = true;\n"
+                    + "  for (let i = 1; i < realPaths.length; i++) {\n"
+                    + "    if (!linkOrCopyReplace(backing, realPaths[i], st)) allOk = false;\n"
+                    + "  }\n"
+                    + "  const first = realPaths[0];\n"
+                    + "  if (allOk && path.basename(backing).startsWith('.l2s.')) {\n"
+                    + "    try {\n"
+                    + "      fs.renameSync(backing, first);\n"
+                    + "      renamed++;\n"
+                    + "    } catch (_) {\n"
+                    + "      if (linkOrCopyReplace(backing, first, st)) {\n"
+                    + "        try { fs.unlinkSync(backing); } catch (_) {}\n"
+                    + "      } else {\n"
+                    + "        allOk = false;\n"
+                    + "      }\n"
+                    + "    }\n"
+                    + "  } else {\n"
+                    + "    if (!linkOrCopyReplace(backing, first, st)) allOk = false;\n"
+                    + "  }\n"
+                    + "  if (allOk) migratedBackings.add(backing);\n"
+                    + "}\n"
+                    + "let metaRemoved = 0;\n"
+                    + "for (const m of metaLinks) {\n"
+                    + "  if (!migratedBackings.has(m.backingPath)) continue;\n"
+                    + "  try { fs.unlinkSync(m.linkPath); metaRemoved++; } catch (_) {}\n"
+                    + "}\n"
+                    + "console.log('[l2s-migrate] groups=' + byBacking.size + ' linked=' + linked\n"
+                    + "  + ' copied=' + copied + ' renamed=' + renamed + ' metaRemoved=' + metaRemoved\n"
+                    + "  + ' unresolved=' + unresolved + ' errors=' + errors);\n"
+                    + "if (errors > 0) process.exit(1);\n";
 
     static final String CHROOT_EXEC_SCRIPT =
             "#!/system/bin/sh\n"
@@ -521,6 +690,69 @@ public final class ChrootRunner {
             return st.st_uid == uid && st.st_gid == uid && (st.st_mode & 07777) == expectedMode;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    public static boolean isLink2SymlinkMigrated(Context ctx) {
+        return new File(ProotRunner.baseDir(ctx), L2S_MARKER_NAME).isFile();
+    }
+
+    /** proot 启动时清除迁移标记，确保后续切回 chroot 时自动迁移新产生的 .l2s.* 符号链接。 */
+    public static void clearLink2SymlinkMarker(Context ctx) {
+        File marker = new File(ProotRunner.baseDir(ctx), L2S_MARKER_NAME);
+        if (marker.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            marker.delete();
+        }
+    }
+
+    /**
+     * 首次切入真 chroot（或从 proot 切回 chroot）时，将容器内遗留的 proot --link2symlink
+     * 宿主绝对路径符号链接实体化为真实硬链接/普通文件。已迁移时 O(1) 跳过。
+     */
+    public static boolean migrateProotLink2Symlinks(Context ctx, RootDetector.RootEnv env, File logFile) {
+        if (env == null || !env.isChroot()) return true;
+        File marker = new File(ProotRunner.baseDir(ctx), L2S_MARKER_NAME);
+        if (marker.isFile()) return true;
+        File rootfs = ProotRunner.rootfsDir(ctx);
+        if (!new File(rootfs, "opt/node/bin/node").isFile()) return false;
+
+        File tmpScript = new File(ProotRunner.tmpDir(ctx), MIGRATE_L2S_SCRIPT_NAME);
+        Process p = null;
+        try {
+            Files.write(tmpScript.toPath(), MIGRATE_L2S_SCRIPT.getBytes(StandardCharsets.UTF_8));
+            try {
+                android.system.Os.chmod(tmpScript.getAbsolutePath(), 0644);
+            } catch (Exception e) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpScript.setReadable(true, false);
+            }
+            List<String> inner = Arrays.asList(
+                    "/opt/node/bin/node",
+                    "/tmp/" + MIGRATE_L2S_SCRIPT_NAME,
+                    rootfs.getAbsolutePath()
+            );
+            File targetLog = logFile != null ? logFile : new File("/dev/null");
+            p = exec(ctx, env, inner, targetLog, null);
+            boolean done = p.waitFor(90_000L, TimeUnit.MILLISECONDS);
+            if (!done) {
+                p.destroyForcibly();
+                return false;
+            }
+            if (p.exitValue() == 0) {
+                Files.write(marker.toPath(),
+                        (System.currentTimeMillis() + "\n").getBytes(StandardCharsets.UTF_8));
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
+            //noinspection ResultOfMethodCallIgnored
+            tmpScript.delete();
         }
     }
 

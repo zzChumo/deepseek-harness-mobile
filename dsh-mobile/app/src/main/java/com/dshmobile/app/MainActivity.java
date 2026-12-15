@@ -163,6 +163,7 @@ public class MainActivity extends AppCompatActivity {
 
     private FrameLayout buildSplash() {
         FrameLayout fl = new FrameLayout(this);
+        Ui.applySystemBarInsets(fl);
         int surfaceColor = MaterialColors.getColor(
                 this, com.google.android.material.R.attr.colorSurface, Ui.bg(this));
         int onSurfaceColor = MaterialColors.getColor(
@@ -210,16 +211,14 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.topMargin = Ui.dp(this, 40);
 
-        MaterialButton settings = new MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        MaterialButton settings = new MaterialButton(this);
         settings.setText("设置");
         settings.setOnClickListener(v ->
                 startActivity(new Intent(this, SettingsActivity.class)));
         btns.addView(settings);
 
         // 启动失败时也能进终端排查容器
-        MaterialButton term = new MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        MaterialButton term = new MaterialButton(this);
         term.setText("终端");
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);

@@ -195,6 +195,7 @@ public final class ProotRunner {
     }
 
     private static Process startProot(Context ctx, List<String> inner, File logFile) throws IOException {
+        ChrootRunner.clearLink2SymlinkMarker(ctx);
         ensureExecutable(ctx);
         ProcessBuilder pb = new ProcessBuilder(buildProotCommand(ctx, inner));
         applyEnv(ctx, pb);
@@ -245,6 +246,19 @@ public final class ProotRunner {
         RootDetector.RootEnv env = RootDetector.get();
         if (env.isChroot()) {
             ChrootRunner.ensureWorkspacePerms(ctx, env);
+        }
+    }
+
+    /** chroot 模式下是否尚未迁移 proot --link2symlink 符号链接。 */
+    public static boolean needsChrootLink2SymlinkMigration(Context ctx) {
+        return isChrootMode() && !ChrootRunner.isLink2SymlinkMigrated(ctx);
+    }
+
+    /** chroot 模式下将旧版 proot --link2symlink 符号链接实体化为真实硬链接/文件（proot 下无操作）。 */
+    public static void migrateChrootLink2Symlinks(Context ctx, File logFile) {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot()) {
+            ChrootRunner.migrateProotLink2Symlinks(ctx, env, logFile);
         }
     }
 

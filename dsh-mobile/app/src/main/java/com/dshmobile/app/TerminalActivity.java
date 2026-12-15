@@ -62,6 +62,7 @@ public class TerminalActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
+        Ui.applySystemBarInsets(root);
 
         // 顶栏：标题 + 清屏/重启
         LinearLayout bar = new LinearLayout(this);

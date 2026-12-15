@@ -9,15 +9,12 @@ android {
     defaultConfig {
         applicationId = "com.dshmobile.app"
         minSdk = 26
-        // targetSdk 必须 ≤28：Android 10+ 对 targetSdk 29+ 的应用启用 SELinux 域
-        // 限制，禁止 exec 私有目录里的二进制（proot/node 都跑不了），Termux 同理。
-        // 这是硬性冲突，因此 Android 16（API 36）适配走另一条路：
-        // targetSdk 保持 28（Android 16 仍可正常安装运行），权限全部显式申请
-        // （POST_NOTIFICATIONS / MANAGE_EXTERNAL_STORAGE / 前台服务声明），
-        // 16KB 页设备在安装期由 BootstrapInstaller 检测并告警。
-        targetSdk = 28
-        versionCode = 45
-        versionName = "1.0.44"
+        // targetSdk 升级为 36（Android 16）：真 chroot（KernelSU / su）不受
+        // untrusted_app 私有目录 exec 限制，并完整适配 Android 15/16 Edge-to-Edge 与前台服务规范。
+        // 注意：非 root 设备回退 proot 时，Android 10+ SELinux 会限制从 filesDir 直接 exec proot。
+        targetSdk = 36
+        versionCode = 46
+        versionName = "1.0.45"
     }
 
     lint {

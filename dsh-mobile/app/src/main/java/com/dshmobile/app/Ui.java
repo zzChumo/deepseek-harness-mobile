@@ -150,4 +150,34 @@ public final class Ui {
         }
         activity.setTaskDescription(td);
     }
+
+    /** 适配 targetSdk 35/36 强制 Edge-to-Edge：为根视图补齐状态栏、导航栏与软键盘安全内边距。 */
+    @SuppressWarnings("deprecation")
+    public static void applySystemBarInsets(View root) {
+        final int baseLeft = root.getPaddingLeft();
+        final int baseTop = root.getPaddingTop();
+        final int baseRight = root.getPaddingRight();
+        final int baseBottom = root.getPaddingBottom();
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l, t, r, b;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars()
+                                | android.view.WindowInsets.Type.displayCutout()
+                                | android.view.WindowInsets.Type.ime());
+                l = bars.left;
+                t = bars.top;
+                r = bars.right;
+                b = bars.bottom;
+            } else {
+                l = insets.getSystemWindowInsetLeft();
+                t = insets.getSystemWindowInsetTop();
+                r = insets.getSystemWindowInsetRight();
+                b = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(baseLeft + l, baseTop + t, baseRight + r, baseBottom + b);
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
 }

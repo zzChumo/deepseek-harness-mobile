@@ -81,6 +81,7 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
         root.setBackgroundColor(Ui.bgSoft(this));
         int pad = Ui.dp(this, 20);
         root.setPadding(pad, pad, pad, pad);
+        Ui.applySystemBarInsets(root);
 
         // 顶部标题区
         LinearLayout header = Ui.card(this);

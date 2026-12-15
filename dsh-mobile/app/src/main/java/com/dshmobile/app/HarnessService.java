@@ -81,7 +81,7 @@ public class HarnessService extends Service {
             }, "dsh-harness-stop").start();
             return START_NOT_STICKY;
         }
-        startForeground(NOTIF_ID, buildNotification("正在启动容器…"));
+        startForegroundCompat(buildNotification("正在启动容器…"));
         acquireWakeLock();
         wantRun = true;
         if (!isRunning()) {
@@ -98,6 +98,12 @@ public class HarnessService extends Service {
             RootDetector.RootEnv env = RootDetector.get();
             appendServiceLog(log, "runtime", env.summary());
             ProotRunner.ensureChrootWorkspacePerms(this);
+            // 从 proot 切入真 chroot 时，一次性将 proot --link2symlink 产生的宿主路径
+            // .l2s.* 符号链接实体化，修复历史会话、附件与 pnpm 插件无法读取的问题
+            if (ProotRunner.needsChrootLink2SymlinkMigration(this)) {
+                updateNotification("正在迁移容器符号链接…");
+                ProotRunner.migrateChrootLink2Symlinks(this, log);
+            }
             // 启动前自检 node-pty：pty.node 缺失时 dsh web 必崩（plugin tree
             // failed to load），先就地修复再启动，避免无意义的崩溃-重启循环
             if (NodePtyFixer.needsFix(ProotRunner.rootfsDir(this))) {
@@ -373,6 +379,15 @@ public class HarnessService extends Service {
                 .addAction(new Notification.Action.Builder(null, "停止", stopPi).build())
                 .setOngoing(true)
                 .build();
+    }
+
+    private void startForegroundCompat(Notification notif) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notif,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, notif);
+        }
     }
 
     private void updateNotification(String text) {
