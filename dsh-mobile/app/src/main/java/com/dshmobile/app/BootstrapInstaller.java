@@ -508,9 +508,16 @@ public final class BootstrapInstaller {
         File etc = new File(rootfs, "etc");
         mkdirsWithMode(etc, rootfs, 0755);
         File resolv = new File(etc, "resolv.conf");
+        if (Files.isSymbolicLink(resolv.toPath())) {
+            // 断开 ubuntu-base 默认指向 ../run/systemd/resolve/stub-resolv.conf 的符号链接，
+            // 避免目标缺失或 0600 权限导致非 root 用户 DNS 失败
+            //noinspection ResultOfMethodCallIgnored
+            resolv.delete();
+        }
         String dns = "nameserver 223.5.5.5\nnameserver 8.8.8.8\n";
         Files.write(resolv.toPath(), dns.getBytes(StandardCharsets.UTF_8));
         chmodPath(resolv, 0644);
+        ensureIpv4FirstGaiConf(etc);
         // apt 源（arm64 ports，中科大镜像），供安装 node-pty 编译工具链。
         // 必须用 http 而非 https：全新 ubuntu-base rootfs 里还没有 CA 证书，
         // https 握手直接失败（certificate is NOT trusted）→ 索引拉不到 →
@@ -541,7 +548,36 @@ public final class BootstrapInstaller {
         mkdirsWithMode(new File(rootfs, "mnt/sd"), rootfs, 0755);
         mkdirsWithMode(new File(rootfs, "mnt/shared"), rootfs, 0755);
         mkdirsWithMode(new File(rootfs, "root"), rootfs, 0700);
-        log("已写入 resolv.conf、apt 源与挂载点");
+        log("已写入 resolv.conf、gai.conf、apt 源与挂载点");
+    }
+
+    /** 检查 /etc/gai.conf 是否已启用 IPv4 优先规则（规避 Android tun0 Fake-IPv6 fc00::/7 路由穿透）。 */
+    static boolean hasIpv4FirstGaiConf(File gaiFile) {
+        if (gaiFile == null || !gaiFile.isFile()) return false;
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(new FileInputStream(gaiFile), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("precedence") && trimmed.contains("::ffff:0:0/96")) {
+                    return true;
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return false;
+    }
+
+    private static void ensureIpv4FirstGaiConf(File etcDir) throws IOException {
+        File gai = new File(etcDir, "gai.conf");
+        if (!hasIpv4FirstGaiConf(gai)) {
+            String rule = "\n# Prefer IPv4 over IPv6 (avoids Android tun0 Fake-IPv6 fc00::/7 route leaks)\n"
+                    + "precedence ::ffff:0:0/96  100\n";
+            try (OutputStream out = new FileOutputStream(gai, true)) {
+                out.write(rule.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        chmodPath(gai, 0644);
     }
 
     /** 在容器里执行命令，日志实时回调，并解析 npm 进度粗略推进百分比。 */

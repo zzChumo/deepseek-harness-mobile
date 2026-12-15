@@ -114,6 +114,8 @@ public class HarnessService extends Service {
             final int port = prefs.getPort();
             try {
                 updateNotification("DeepSeek Harness 运行中（" + env.shortLabel() + "）· 端口 " + port);
+                // 先清理上次强杀 App 后可能残留的 chroot 孤儿进程，避免 EADDRINUSE 反复崩溃重启
+                ProotRunner.killStaleChrootProcess(this, "dsh-web");
                 // 先起 Web：容器 SSH 要 apt 装 openssh，网络差时可能耗时数十秒甚至
                 // 失败重试，绝不能挡在 Web 关键路径前（否则界面迟迟进不去）。
                 process = ProotRunner.startWeb(this, port);
@@ -307,6 +309,7 @@ public class HarnessService extends Service {
         BootstrapInstaller.ensureSshServerInstalled(this, log);
         if (!new File(ProotRunner.rootfsDir(this), "usr/sbin/sshd").isFile()) return;
         if (sshdProcess != null && sshdProcess.isAlive()) return;
+        ProotRunner.killStaleChrootProcess(this, "dsh-sshd");
         try {
             sshdProcess = ProotRunner.startSshd(this, prefs.getSshPort(), log);
         } catch (IOException e) {

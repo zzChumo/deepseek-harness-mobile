@@ -39,6 +39,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         DynamicColors.applyToActivityIfAvailable(this);
         super.onCreate(savedInstanceState);
+        Ui.applyTaskDescription(this);
 
         Prefs prefs = Prefs.of(this);
         if (!prefs.isSetupDone()) {

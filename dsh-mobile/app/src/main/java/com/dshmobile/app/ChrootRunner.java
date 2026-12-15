@@ -118,9 +118,9 @@ public final class ChrootRunner {
                     + "\n"
                     + "CHROOT_ENV=\"PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
                     + "if [ -n \"$BB\" ] && \"$BB\" --list 2>/dev/null | grep -qx chroot; then\n"
-                    + "  exec \"$BB\" chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "  exec \"$BB\" chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access NODE_OPTIONS=--dns-result-order=ipv4first /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
                     + "else\n"
-                    + "  exec chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "  exec chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access NODE_OPTIONS=--dns-result-order=ipv4first /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
                     + "fi\n";
 
     private ChrootRunner() {
@@ -263,38 +263,57 @@ public final class ChrootRunner {
     }
 
     /**
-     * 按 pidfile 终止 chroot 内的 root 进程及其子进程（防止 kill su 客户端后
-     * root 守护进程成为孤儿继续占端口）。纯 POSIX sh 实现，不依赖 awk。
+     * 按 pidfile 终止 chroot 内的容器进程及其后代（防止停止或强杀 App 后 root/dsh
+     * 守护进程成为孤儿继续占端口）。先校验 /proc/&lt;pid&gt;/root 与本容器 rootfs 一致，
+     * 防止重启后 PID 复用误杀无关宿主进程。纯 POSIX sh 实现，不依赖 awk。
      */
-    public static void killByPidFile(RootDetector.RootEnv env, File pidFile) {
+    public static void killByPidFile(Context ctx, RootDetector.RootEnv env, File pidFile) {
         if (env == null || !env.isChroot() || pidFile == null || !pidFile.isFile()) return;
         String pf = shQuote(pidFile.getAbsolutePath());
+        String rootPath = shQuote(ProotRunner.rootfsDir(ctx).getAbsolutePath());
         String script = "if [ -f " + pf + " ]; then\n"
                 + "  PID=$(cat " + pf + " 2>/dev/null)\n"
                 + "  rm -f " + pf + " 2>/dev/null || true\n"
+                + "  R=" + rootPath + "\n"
                 + "  if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null; then\n"
-                + "    kill_children() {\n"
-                + "      SIG=\"$1\"\n"
-                + "      for d in /proc/[0-9]*; do\n"
-                + "        [ -r \"$d/status\" ] || continue\n"
-                + "        while IFS=: read -r k v; do\n"
-                + "          if [ \"$k\" = \"PPid\" ]; then\n"
-                + "            v=${v#\"${v%%[! 	]*}\"}\n"
-                + "            [ \"$v\" = \"$PID\" ] && kill \"-$SIG\" \"${d#/proc/}\" 2>/dev/null || true\n"
-                + "            break\n"
-                + "          fi\n"
-                + "        done < \"$d/status\"\n"
+                + "    PROOT=$(readlink \"/proc/$PID/root\" 2>/dev/null || true)\n"
+                + "    [ \"$PROOT\" = \"$R\" ] || exit 0\n"
+                + "    collect_tree() {\n"
+                + "      QUEUE=\"$1\"\n"
+                + "      FOUND=\"\"\n"
+                + "      while [ -n \"$QUEUE\" ]; do\n"
+                + "        NEXT=\"\"\n"
+                + "        for d in /proc/[0-9]*; do\n"
+                + "          [ -r \"$d/status\" ] || continue\n"
+                + "          [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n"
+                + "          CPID=\"${d#/proc/}\"\n"
+                + "          case \" $1 $FOUND \" in *\" $CPID \"*) continue ;; esac\n"
+                + "          while IFS=: read -r k v; do\n"
+                + "            if [ \"$k\" = \"PPid\" ]; then\n"
+                + "              v=${v#\"${v%%[! 	]*}\"}\n"
+                + "              case \" $QUEUE \" in\n"
+                + "                *\" $v \"*)\n"
+                + "                  FOUND=\"$FOUND $CPID\"\n"
+                + "                  NEXT=\"$NEXT $CPID\"\n"
+                + "                  ;;\n"
+                + "              esac\n"
+                + "              break\n"
+                + "            fi\n"
+                + "          done < \"$d/status\"\n"
+                + "        done\n"
+                + "        QUEUE=\"$NEXT\"\n"
                 + "      done\n"
+                + "      echo \"$FOUND\"\n"
                 + "    }\n"
-                + "    kill_children TERM\n"
-                + "    kill -TERM \"$PID\" 2>/dev/null || true\n"
+                + "    ALL=\"$PID $(collect_tree \"$PID\")\"\n"
+                + "    for p in $ALL; do kill -TERM \"$p\" 2>/dev/null || true; done\n"
                 + "    i=0\n"
                 + "    while [ $i -lt 10 ] && kill -0 \"$PID\" 2>/dev/null; do\n"
                 + "      sleep 0.2 2>/dev/null || sleep 1\n"
                 + "      i=$((i+1))\n"
                 + "    done\n"
-                + "    kill_children KILL\n"
-                + "    kill -KILL \"$PID\" 2>/dev/null || true\n"
+                + "    ALL=\"$PID $(collect_tree \"$PID\")\"\n"
+                + "    for p in $ALL; do kill -KILL \"$p\" 2>/dev/null || true; done\n"
                 + "  fi\n"
                 + "fi\n";
         runRootShell(env, script, 5000L);
@@ -336,8 +355,8 @@ public final class ChrootRunner {
     }
 
     /**
-     * 确保 chroot 关键目录权限与 /home/dsh setgid 就绪（已就绪时通过 Os.stat O(1) 直接返回，
-     * 不触发 su 进程或全量 chown -R）。
+     * 确保 chroot 关键目录权限、网络配置文件（resolv.conf / gai.conf）与 /home/dsh setgid 就绪
+     * （已就绪时通过 Os.stat O(1) 直接返回，不触发 su 进程或全量 chown -R）。
      *
      * <p>/home/dsh 设为 {@code AppUid:AppUid} + {@code 2755}（不设 g+w 以满足 OpenSSH
      * StrictModes，同时通过 setgid + root 侧 umask 0002 让 root 新建的子目录与文件自动继承
@@ -350,14 +369,32 @@ public final class ChrootRunner {
         File homeParent = new File(rootfs, "home");
         File homeDir = new File(homeParent, "dsh");
         File optDir = new File(rootfs, "opt");
+        File etcDir = new File(rootfs, "etc");
+        File runDir = new File(rootfs, "run");
+        File profileD = new File(etcDir, "profile.d");
+        File hostsFile = new File(etcDir, "hosts");
+        File nsswitchFile = new File(etcDir, "nsswitch.conf");
+        File resolvFile = new File(etcDir, "resolv.conf");
+        File gaiFile = new File(etcDir, "gai.conf");
         File tmpDir = ProotRunner.tmpDir(ctx);
 
         boolean rootOk = hasMode(rootfs, 0755);
         boolean homeParentOk = hasMode(homeParent, 0755);
         boolean optOk = !optDir.exists() || hasMode(optDir, 0755);
+        boolean etcOk = !etcDir.exists() || hasMode(etcDir, 0755);
+        boolean runOk = !runDir.exists() || hasMode(runDir, 0755);
+        boolean profileDOk = !profileD.exists() || hasMode(profileD, 0755);
+        boolean hostsOk = !hostsFile.exists() || hasMode(hostsFile, 0644);
+        boolean nsswitchOk = !nsswitchFile.exists() || hasMode(nsswitchFile, 0644);
+        boolean resolvOk = resolvFile.isFile()
+                && resolvFile.length() > 0
+                && !Files.isSymbolicLink(resolvFile.toPath())
+                && hasMode(resolvFile, 0644);
+        boolean gaiOk = hasMode(gaiFile, 0644) && BootstrapInstaller.hasIpv4FirstGaiConf(gaiFile);
         boolean tmpOk = hasMode(tmpDir, 01777);
         boolean homeReady = hasOwnerAndMode(homeDir, uid, 02755);
-        if (rootOk && homeParentOk && optOk && tmpOk && homeReady) {
+        if (rootOk && homeParentOk && optOk && etcOk && runOk && profileDOk
+                && hostsOk && nsswitchOk && resolvOk && gaiOk && tmpOk && homeReady) {
             return;
         }
 
@@ -366,6 +403,13 @@ public final class ChrootRunner {
         String qHomeParent = shQuote(homeParent.getAbsolutePath());
         String qHome = shQuote(homeDir.getAbsolutePath());
         String qOpt = shQuote(optDir.getAbsolutePath());
+        String qEtc = shQuote(etcDir.getAbsolutePath());
+        String qRun = shQuote(runDir.getAbsolutePath());
+        String qProfileD = shQuote(profileD.getAbsolutePath());
+        String qHosts = shQuote(hostsFile.getAbsolutePath());
+        String qNsswitch = shQuote(nsswitchFile.getAbsolutePath());
+        String qResolv = shQuote(resolvFile.getAbsolutePath());
+        String qGai = shQuote(gaiFile.getAbsolutePath());
         String qTmp = shQuote(tmpDir.getAbsolutePath());
 
         if (!rootOk) {
@@ -377,6 +421,43 @@ public final class ChrootRunner {
         }
         if (!optOk) {
             sb.append("chmod 0755 ").append(qOpt).append(" 2>/dev/null || true\n");
+        }
+        if (!etcOk) {
+            sb.append("chmod 0755 ").append(qEtc).append(" 2>/dev/null || true\n");
+        }
+        if (!runOk) {
+            sb.append("chmod 0755 ").append(qRun).append(" 2>/dev/null || true\n");
+        }
+        if (!profileDOk) {
+            sb.append("chmod 0755 ").append(qProfileD).append(" 2>/dev/null || true\n");
+        }
+        if (!hostsOk) {
+            sb.append("chmod 0644 ").append(qHosts).append(" 2>/dev/null || true\n");
+        }
+        if (!nsswitchOk) {
+            sb.append("chmod 0644 ").append(qNsswitch).append(" 2>/dev/null || true\n");
+        }
+        if (!resolvOk) {
+            sb.append("R=").append(qResolv).append('\n');
+            sb.append("if [ -L \"$R\" ]; then\n");
+            sb.append("  CONTENT=$(cat \"$R\" 2>/dev/null || true)\n");
+            sb.append("  rm -f \"$R\" 2>/dev/null || true\n");
+            sb.append("  if [ -n \"$CONTENT\" ]; then\n");
+            sb.append("    printf '%s\\n' \"$CONTENT\" > \"$R\" 2>/dev/null || true\n");
+            sb.append("  else\n");
+            sb.append("    printf 'nameserver 223.5.5.5\\nnameserver 8.8.8.8\\n' > \"$R\" 2>/dev/null || true\n");
+            sb.append("  fi\n");
+            sb.append("elif [ ! -s \"$R\" ]; then\n");
+            sb.append("  printf 'nameserver 223.5.5.5\\nnameserver 8.8.8.8\\n' > \"$R\" 2>/dev/null || true\n");
+            sb.append("fi\n");
+            sb.append("chmod 0644 \"$R\" 2>/dev/null || true\n");
+        }
+        if (!gaiOk) {
+            sb.append("G=").append(qGai).append('\n');
+            sb.append("if ! grep -q '^precedence ::ffff:0:0/96' \"$G\" 2>/dev/null; then\n");
+            sb.append("  printf '\\nprecedence ::ffff:0:0/96  100\\n' >> \"$G\" 2>/dev/null || true\n");
+            sb.append("fi\n");
+            sb.append("chmod 0644 \"$G\" 2>/dev/null || true\n");
         }
         if (!tmpOk) {
             sb.append("mkdir -p ").append(qTmp).append(" 2>/dev/null || true\n");

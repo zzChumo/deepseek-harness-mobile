@@ -132,4 +132,22 @@ public final class Ui {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 0.5f)));
         return v;
     }
+
+    /** 显式同步最近任务卡片的标题与图标（缓解 HyperOS 等系统覆盖更新后的多任务缓存残留）。 */
+    @SuppressWarnings("deprecation")
+    public static void applyTaskDescription(android.app.Activity activity) {
+        String label = activity.getString(R.string.app_name);
+        android.app.ActivityManager.TaskDescription td;
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            td = new android.app.ActivityManager.TaskDescription.Builder()
+                    .setLabel(label)
+                    .setIcon(R.mipmap.ic_launcher)
+                    .build();
+        } else if (android.os.Build.VERSION.SDK_INT >= 28) {
+            td = new android.app.ActivityManager.TaskDescription(label, R.mipmap.ic_launcher);
+        } else {
+            td = new android.app.ActivityManager.TaskDescription(label);
+        }
+        activity.setTaskDescription(td);
+    }
 }

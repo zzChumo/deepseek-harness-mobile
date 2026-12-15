@@ -164,6 +164,7 @@ public final class ProotRunner {
         // 执行、fs-sandbox 不设围栏、approval 也不再逐条询问（dsh-base 组合里
         // sandbox-policy 与 approval 都读这个环境变量作为部署级覆盖）。
         cmd.add("DSH_PERMISSION_MODE=danger-full-access");
+        cmd.add("NODE_OPTIONS=--dns-result-order=ipv4first");
         cmd.addAll(inner);
         return cmd;
     }
@@ -204,11 +205,11 @@ public final class ProotRunner {
         return pb.start();
     }
 
-    /** 终止容器进程：chroot 模式先按 pidfile 终止 root 进程树，再销毁 Java 侧句柄。 */
+    /** 终止容器进程：chroot 模式先按 pidfile 终止容器进程树，再销毁 Java 侧句柄。 */
     public static void destroyProcess(Context ctx, Process p, String pidTag) {
         RootDetector.RootEnv env = RootDetector.get();
         if (env.isChroot() && pidTag != null && !pidTag.isEmpty()) {
-            ChrootRunner.killByPidFile(env, pidFile(ctx, pidTag));
+            ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag));
         }
         if (p != null) {
             p.destroy();
@@ -220,6 +221,14 @@ public final class ProotRunner {
                 Thread.currentThread().interrupt();
                 p.destroyForcibly();
             }
+        }
+    }
+
+    /** 清理上次强杀 App 后遗留的 chroot 孤儿进程（proot 模式无操作）。 */
+    public static void killStaleChrootProcess(Context ctx, String pidTag) {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot() && pidTag != null && !pidTag.isEmpty()) {
+            ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag));
         }
     }
 
@@ -265,8 +274,32 @@ public final class ProotRunner {
     /**
      * 启动 dsh web 服务进程。stdout 用管道交给调用方 pump（既落日志又抓认证
      * URL），因此不再直接重定向到文件。
+     *
+     * <p>chroot 模式下在对齐 dsh UID/GID 至当前 App UID 并加入 aid_inet(3003) 组后，
+     * 通过 {@code setpriv} 降权以 dsh（App UID）运行 dsh web，使其与 proot 模式及
+     * 宿主 App 命中同一套 Android VPN/防火墙策略路由，且写入 /home/dsh 不再产生 root 属主文件。
      */
     public static Process startWeb(Context ctx, int port) throws IOException {
+        if (isChrootMode()) {
+            int appUid = android.os.Process.myUid();
+            List<String> inner = new ArrayList<>();
+            inner.add("/bin/sh");
+            inner.add("-c");
+            inner.add(buildChrootUserSyncScript(appUid)
+                    + "if command -v setpriv >/dev/null 2>&1; then "
+                    + "  if id dsh >/dev/null 2>&1; then "
+                    + "    exec setpriv --reuid=dsh --regid=dsh --init-groups -- "
+                    + "      /usr/bin/env USER=dsh LOGNAME=dsh HOME=/home/dsh "
+                    + "      dsh web --host 127.0.0.1 --port " + port + " --no-open; "
+                    + "  else "
+                    + "    exec setpriv --reuid=" + appUid + " --regid=" + appUid + " --groups=3003 -- "
+                    + "      /usr/bin/env USER=dsh LOGNAME=dsh HOME=/home/dsh "
+                    + "      dsh web --host 127.0.0.1 --port " + port + " --no-open; "
+                    + "  fi; "
+                    + "fi; "
+                    + "exec dsh web --host 127.0.0.1 --port " + port + " --no-open");
+            return execPiped(ctx, inner, "dsh-web");
+        }
         List<String> inner = new ArrayList<>();
         inner.add("dsh");
         inner.add("web");
@@ -277,6 +310,39 @@ public final class ProotRunner {
         // 传 --no-open 避免尝试拉起宿主默认浏览器（容器里必然失败，且日志多一行噪音）。
         inner.add("--no-open");
         return execPiped(ctx, inner, "dsh-web");
+    }
+
+    /**
+     * 生成 chroot 内幂等同步 dsh 用户/组至动态 App UID 并加入 aid_inet(3003) 的 shell 片段。
+     * 由 {@link #startWeb} 与 {@link #startSshd} 共用；已对齐时 O(1) 跳过。
+     */
+    private static String buildChrootUserSyncScript(int appUid) {
+        return "groupadd -f -g 3003 aid_inet >/dev/null 2>&1 || true; "
+                + "APP_UID=" + appUid + "; "
+                + "if ! id dsh >/dev/null 2>&1; then "
+                + "  getent group dsh >/dev/null 2>&1 || groupadd -o -g \"$APP_UID\" dsh >/dev/null 2>&1 || true; "
+                + "  useradd -M -o -u \"$APP_UID\" -g \"$APP_UID\" -d /home/dsh -s /bin/bash dsh >/dev/null 2>&1 "
+                + "    || useradd -M -d /home/dsh -s /bin/bash dsh; "
+                + "else "
+                + "  OLD_UID=$(id -u dsh 2>/dev/null || true); "
+                + "  OLD_GID=$(id -g dsh 2>/dev/null || true); "
+                + "  if [ \"$OLD_UID\" != \"$APP_UID\" ] || [ \"$OLD_GID\" != \"$APP_UID\" ]; then "
+                + "    if getent group dsh >/dev/null 2>&1; then "
+                + "      (awk -F: -v OFS=: -v g=\"$APP_UID\" '$1==\"dsh\"{$3=g}{print}' /etc/group > /etc/group.dsh.tmp "
+                + "        && [ -s /etc/group.dsh.tmp ] && chmod 0644 /etc/group.dsh.tmp && mv /etc/group.dsh.tmp /etc/group) "
+                + "        || rm -f /etc/group.dsh.tmp; "
+                + "    else "
+                + "      groupadd -o -g \"$APP_UID\" dsh >/dev/null 2>&1 || true; "
+                + "    fi; "
+                + "    (awk -F: -v OFS=: -v u=\"$APP_UID\" '$1==\"dsh\"{$3=u;$4=u}{print}' /etc/passwd > /etc/passwd.dsh.tmp "
+                + "      && [ -s /etc/passwd.dsh.tmp ] && chmod 0644 /etc/passwd.dsh.tmp && mv /etc/passwd.dsh.tmp /etc/passwd) "
+                + "      || rm -f /etc/passwd.dsh.tmp; "
+                + "    if [ -n \"$OLD_UID\" ] && [ \"$OLD_UID\" != \"0\" ] && [ \"$OLD_UID\" != \"$APP_UID\" ]; then "
+                + "      find /home/dsh -xdev -uid \"$OLD_UID\" -exec chown \"$APP_UID:$APP_UID\" {} + 2>/dev/null || true; "
+                + "    fi; "
+                + "  fi; "
+                + "fi; "
+                + "usermod -aG aid_inet dsh >/dev/null 2>&1 || true; ";
     }
 
     /**
@@ -295,36 +361,11 @@ public final class ProotRunner {
         // chroot 下需确保 /run/sshd 与 host keys 属主权限，动态将 dsh 的 UID/GID
         // 同步为当前 App UID（与 /home/dsh、/opt/node 属主一致且不硬编码设备 UID），
         // 并把 dsh 加入 aid_inet(3003) 组。
-        String userSync;
-        if (chroot) {
-            int appUid = android.os.Process.myUid();
-            userSync = "APP_UID=" + appUid + "; "
-                    + "if ! id dsh >/dev/null 2>&1; then "
-                    + "  getent group dsh >/dev/null 2>&1 || groupadd -o -g \"$APP_UID\" dsh >/dev/null 2>&1 || true; "
-                    + "  useradd -M -o -u \"$APP_UID\" -g \"$APP_UID\" -d /home/dsh -s /bin/bash dsh >/dev/null 2>&1 "
-                    + "    || useradd -M -d /home/dsh -s /bin/bash dsh; "
-                    + "else "
-                    + "  OLD_UID=$(id -u dsh 2>/dev/null || true); "
-                    + "  OLD_GID=$(id -g dsh 2>/dev/null || true); "
-                    + "  if [ \"$OLD_UID\" != \"$APP_UID\" ] || [ \"$OLD_GID\" != \"$APP_UID\" ]; then "
-                    + "    if getent group dsh >/dev/null 2>&1; then "
-                    + "      (awk -F: -v OFS=: -v g=\"$APP_UID\" '$1==\"dsh\"{$3=g}{print}' /etc/group > /etc/group.dsh.tmp "
-                    + "        && [ -s /etc/group.dsh.tmp ] && chmod 0644 /etc/group.dsh.tmp && mv /etc/group.dsh.tmp /etc/group) "
-                    + "        || rm -f /etc/group.dsh.tmp; "
-                    + "    else "
-                    + "      groupadd -o -g \"$APP_UID\" dsh >/dev/null 2>&1 || true; "
-                    + "    fi; "
-                    + "    (awk -F: -v OFS=: -v u=\"$APP_UID\" '$1==\"dsh\"{$3=u;$4=u}{print}' /etc/passwd > /etc/passwd.dsh.tmp "
-                    + "      && [ -s /etc/passwd.dsh.tmp ] && chmod 0644 /etc/passwd.dsh.tmp && mv /etc/passwd.dsh.tmp /etc/passwd) "
-                    + "      || rm -f /etc/passwd.dsh.tmp; "
-                    + "    if [ -n \"$OLD_UID\" ] && [ \"$OLD_UID\" != \"0\" ] && [ \"$OLD_UID\" != \"$APP_UID\" ]; then "
-                    + "      find /home/dsh -xdev -uid \"$OLD_UID\" -exec chown \"$APP_UID:$APP_UID\" {} + 2>/dev/null || true; "
-                    + "    fi; "
-                    + "  fi; "
-                    + "fi; ";
-        } else {
-            userSync = "id dsh >/dev/null 2>&1 || useradd -d /home/dsh -s /bin/bash dsh; ";
-        }
+        String userSync = chroot
+                ? buildChrootUserSyncScript(android.os.Process.myUid())
+                : "groupadd -f -g 3003 aid_inet >/dev/null 2>&1 || true; "
+                + "id dsh >/dev/null 2>&1 || useradd -d /home/dsh -s /bin/bash dsh; "
+                + "usermod -aG aid_inet dsh >/dev/null 2>&1 || true; ";
         String profileContent = chroot
                 ? "export PATH=/opt/node/bin:$PATH\\nif [ \"$(id -u)\" = \"0\" ]; then umask 0002; fi\\n"
                 : "export PATH=/opt/node/bin:$PATH\\n";
@@ -333,9 +374,7 @@ public final class ProotRunner {
                 + "ssh-keygen -A >/dev/null 2>&1; "
                 + "chown root:root /etc/ssh/ssh_host_* 2>/dev/null || true; "
                 + "chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true; "
-                + "groupadd -f -g 3003 aid_inet >/dev/null 2>&1 || true; "
                 + userSync
-                + "usermod -aG aid_inet dsh >/dev/null 2>&1 || true; "
                 + "echo 'dsh:" + pw + "' | chpasswd && echo 'root:" + pw + "' | chpasswd && "
                 + "printf '" + profileContent + "' > /etc/profile.d/dsh-node.sh && "
                 + "(chmod 0644 /etc/profile.d/dsh-node.sh 2>/dev/null || true) && "

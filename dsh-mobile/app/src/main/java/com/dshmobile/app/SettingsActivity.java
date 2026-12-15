@@ -53,6 +53,7 @@ public class SettingsActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         DynamicColors.applyToActivityIfAvailable(this);
         super.onCreate(savedInstanceState);
+        Ui.applyTaskDescription(this);
         prefs = Prefs.of(this);
         resolveColors();
         buildUi();
