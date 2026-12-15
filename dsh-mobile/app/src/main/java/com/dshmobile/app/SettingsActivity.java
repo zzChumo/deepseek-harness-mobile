@@ -536,7 +536,7 @@ public class SettingsActivity extends AppCompatActivity {
 
     private MaterialButton tonalButton(String text) {
         MaterialButton b = new MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonTonalStyle);
+                this, null, R.attr.harnessTonalButtonStyle);
         b.setText(text);
         return b;
     }
