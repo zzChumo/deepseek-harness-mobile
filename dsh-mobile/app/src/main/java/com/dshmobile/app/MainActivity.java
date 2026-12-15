@@ -32,6 +32,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView splashStatus;
     private Handler handler;
     private volatile boolean stopPolling;
+    private volatile Thread pollThread;
     private int port;
 
     @Override
@@ -75,27 +76,30 @@ public class MainActivity extends AppCompatActivity {
     /** 进入 App 时检查 GitHub Releases 最新版本，有新版本弹更新提示。静默失败。 */
     private void checkUpdate() {
         new Thread(() -> {
+            java.net.HttpURLConnection c = null;
             try {
                 java.net.URL url = new java.net.URL(
                         "https://api.github.com/repos/Ajwyunsx/deepseek-harness-mobile/releases/latest");
-                java.net.HttpURLConnection c = (java.net.HttpURLConnection) url.openConnection();
+                c = (java.net.HttpURLConnection) url.openConnection();
                 c.setConnectTimeout(6000);
                 c.setReadTimeout(6000);
                 c.setRequestProperty("Accept", "application/vnd.github+json");
                 c.setRequestProperty("User-Agent", "dsh-mobile/" + currentVersion());
-                java.io.InputStream in = c.getInputStream();
-                java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
-                byte[] chunk = new byte[4096];
-                int n;
-                while ((n = in.read(chunk)) != -1) buf.write(chunk, 0, n);
-                in.close();
-                c.disconnect();
+                java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream(2048);
+                try (java.io.InputStream in = c.getInputStream()) {
+                    byte[] chunk = new byte[4096];
+                    int n;
+                    while ((n = in.read(chunk)) != -1) buf.write(chunk, 0, n);
+                }
+                if (isFinishing() || isDestroyed()) return;
                 org.json.JSONObject j = new org.json.JSONObject(buf.toString("UTF-8"));
                 String tag = j.optString("tag_name", "");
                 String notes = j.optString("body", "");
                 handler.post(() -> maybeShowUpdate(tag, notes));
             } catch (Exception ignored) {
                 // 断网/GitHub 不可达：静默跳过，不影响使用
+            } finally {
+                if (c != null) c.disconnect();
             }
         }, "dsh-update-check").start();
     }
@@ -261,7 +265,7 @@ public class MainActivity extends AppCompatActivity {
     private void waitForServerAndLoad(final RootDetector.RootEnv env) {
         stopPolling = false;
         final String mode = env.shortLabel();
-        new Thread(() -> {
+        pollThread = new Thread(() -> {
             long deadline = System.currentTimeMillis() + 120_000;
             boolean up = false;
             while (!stopPolling && System.currentTimeMillis() < deadline) {
@@ -270,10 +274,13 @@ public class MainActivity extends AppCompatActivity {
                     break;
                 }
                 final long left = (deadline - System.currentTimeMillis()) / 1000;
-                handler.post(() -> splashStatus.setText(
-                        HarnessService.isRunning()
+                handler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        splashStatus.setText(HarnessService.isRunning()
                                 ? "容器已启动（" + mode + "），等待服务就绪… (" + left + "s)"
-                                : "正在启动容器（" + mode + "）… (" + left + "s)"));
+                                : "正在启动容器（" + mode + "）… (" + left + "s)");
+                    }
+                });
                 try {
                     Thread.sleep(1000);
                 } catch (InterruptedException e) {
@@ -290,7 +297,8 @@ public class MainActivity extends AppCompatActivity {
                     splashStatus.setText("等待超时（" + mode + "）。请到设置查看日志，或点“重新安装”。");
                 }
             });
-        }, "dsh-port-poll").start();
+        }, "dsh-port-poll");
+        pollThread.start();
     }
 
     /** TCP 能连上不代表 HTTP 服务就绪（proot/服务预热期会占了端口但不响应），
@@ -314,6 +322,10 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         stopPolling = true;
+        Thread t = pollThread;
+        pollThread = null;
+        if (t != null) t.interrupt();
+        if (handler != null) handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 }

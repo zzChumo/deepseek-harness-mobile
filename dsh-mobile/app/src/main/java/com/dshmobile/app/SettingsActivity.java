@@ -30,6 +30,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -80,6 +82,12 @@ public class SettingsActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         if (list != null) refresh();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (list != null) list.removeCallbacks(null);
+        super.onDestroy();
     }
 
     private void buildUi() {
@@ -135,17 +143,9 @@ public class SettingsActivity extends AppCompatActivity {
         addHeader("服务");
         LinearLayout svcCard = addCard();
         addRow(svcCard, "Web 端口", String.valueOf(prefs.getPort()),
-                v -> editText("Web 端口", String.valueOf(prefs.getPort()), t -> {
-                    try {
-                        int p = Integer.parseInt(t.trim());
-                        if (p > 0 && p < 65536) {
-                            prefs.setPort(p);
-                            toast("端口已保存，重启服务后生效");
-                            refresh();
-                        }
-                    } catch (NumberFormatException ignored) {
-                        toast("端口无效");
-                    }
+                v -> promptPort("Web 端口", prefs.getPort(), p -> {
+                    prefs.setPort(p);
+                    toast("端口已保存，重启服务后生效");
                 }));
         svcCard.addView(makeDivider());
         addRow(svcCard, "服务状态", HarnessService.isRunning() ? "运行中" : "已停止", null);
@@ -184,7 +184,9 @@ public class SettingsActivity extends AppCompatActivity {
             } else {
                 HarnessService.startService(this);
             }
-            list.postDelayed(this::refresh, 800);
+            list.postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed()) refresh();
+            }, 800);
         });
         LinearLayout.LayoutParams tbp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
@@ -197,6 +199,7 @@ public class SettingsActivity extends AppCompatActivity {
             // 停止在独立线程执行（强杀兜底最长 ~3s），等旧容器确实死掉再启动，
             // 否则启动时 isRunning() 仍为 true，runLoop 不会被拉起，服务假死
             list.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 HarnessService.startService(this);
                 refresh();
             }, 4000);
@@ -226,17 +229,9 @@ public class SettingsActivity extends AppCompatActivity {
         });
         sshCard.addView(makeDivider());
         addRow(sshCard, "SSH 端口", String.valueOf(prefs.getSshPort()) + "（若与本机 Termux 冲突可改）",
-                v -> editText("SSH 端口", String.valueOf(prefs.getSshPort()), t -> {
-                    try {
-                        int p = Integer.parseInt(t.trim());
-                        if (p > 0 && p < 65536) {
-                            prefs.setSshPort(p);
-                            toast("SSH 端口已保存，重启服务后生效");
-                            refresh();
-                        }
-                    } catch (NumberFormatException ignored) {
-                        toast("端口无效");
-                    }
+                v -> promptPort("SSH 端口", prefs.getSshPort(), p -> {
+                    prefs.setSshPort(p);
+                    toast("SSH 端口已保存，重启服务后生效");
                 }));
 
         // ---- 后台保活 ----
@@ -386,20 +381,9 @@ public class SettingsActivity extends AppCompatActivity {
 
     private void showLog(String name) {
         File f = new File(ProotRunner.baseDir(this), name);
-        StringBuilder sb = new StringBuilder();
-        if (f.isFile()) {
-            try {
-                byte[] all = java.nio.file.Files.readAllBytes(f.toPath());
-                int from = Math.max(0, all.length - 60_000);
-                sb.append(new String(all, from, all.length - from));
-            } catch (Exception e) {
-                sb.append("读取失败: ").append(e.getMessage());
-            }
-        } else {
-            sb.append("（暂无日志）");
-        }
+        String text = readLogTail(f, 60_000);
         TextView tv = new TextView(this);
-        tv.setText(sb.toString());
+        tv.setText(text);
         tv.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall);
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextColor(colorOnSurfaceVariant);
@@ -413,6 +397,51 @@ public class SettingsActivity extends AppCompatActivity {
                 .setView(sv)
                 .setPositiveButton("关闭", null)
                 .show();
+    }
+
+    /** 仅 seek 读取日志文件尾部，避免超大日志整文件读入堆内存引发 OOM。 */
+    private static String readLogTail(File f, int maxBytes) {
+        if (!f.isFile()) return "（暂无日志）";
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            if (len == 0) return "（暂无日志）";
+            long start = Math.max(0L, len - maxBytes);
+            raf.seek(start);
+            byte[] buf = new byte[(int) (len - start)];
+            raf.readFully(buf);
+            int offset = 0;
+            if (start > 0) {
+                // 从截断后的首行边界开始解码，避免首字符 UTF-8 半截乱码
+                for (int i = 0; i < buf.length; i++) {
+                    if (buf[i] == '\n') {
+                        offset = i + 1;
+                        break;
+                    }
+                }
+            }
+            return new String(buf, offset, buf.length - offset, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "读取失败: " + e.getMessage();
+        }
+    }
+
+    private void promptPort(String title, int current, OnPort cb) {
+        editText(title, String.valueOf(current), t -> {
+            try {
+                int p = Integer.parseInt(t.trim());
+                if (p > 0 && p < 65536) {
+                    cb.accept(p);
+                    refresh();
+                    return;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+            toast("端口无效");
+        });
+    }
+
+    private interface OnPort {
+        void accept(int port);
     }
 
     private void editText(String title, String current, OnText cb) {

@@ -1,5 +1,6 @@
 package com.dshmobile.app;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -56,6 +57,7 @@ public final class HarnessOverlay {
     /** 取 package.json 里第一个 version 字段（顶层键，位于文件开头）。 */
     private static final Pattern VERSION_FIELD =
             Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"");
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     private HarnessOverlay() {
     }
@@ -101,6 +103,7 @@ public final class HarnessOverlay {
     public static String apply(File rootfsDir, File overlayDir) {
         try {
             Map<String, PackageExpectation> manifest = readManifest(overlayDir);
+            byte[] hashBuf = new byte[8192];
             int applied = 0;
             int current = 0;
             int failed = 0;
@@ -132,11 +135,11 @@ public final class HarnessOverlay {
                         if (!source.isFile()) {
                             notes.add(where + ": 资产缺失 " + expectation.path);
                             failed++;
-                        } else if (expectation.sha256.equals(sha256(destination))) {
+                        } else if (expectation.sha256.equals(sha256(destination, hashBuf))) {
                             current++;
                             currentHere++;
                         } else if (writeAtomically(source, destination)
-                                && expectation.sha256.equals(sha256(destination))) {
+                                && expectation.sha256.equals(sha256(destination, hashBuf))) {
                             applied++;
                             appliedHere++;
                         } else {
@@ -171,13 +174,14 @@ public final class HarnessOverlay {
      */
     public static boolean needsApply(File rootfsDir, File overlayDir) {
         try {
+            byte[] hashBuf = new byte[8192];
             for (PackageExpectation plan : readManifest(overlayDir).values()) {
                 for (File target : installedPackageDirs(rootfsDir, plan.name)) {
                     String installed = installedVersion(target);
                     if (installed == null || !installed.equals(plan.version)) continue;
                     for (FileExpectation expectation : plan.files) {
                         File destination = new File(target, expectation.path.replace('/', File.separatorChar));
-                        if (!expectation.sha256.equals(sha256(destination))) return true;
+                        if (!expectation.sha256.equals(sha256(destination, hashBuf))) return true;
                     }
                 }
             }
@@ -217,22 +221,25 @@ public final class HarnessOverlay {
         return installedVersion(new File(rootfsDir, CLI_PACKAGE.replace('/', File.separatorChar)));
     }
 
-    /** 读取覆盖层清单；没有清单（老版本资产）时返回空表。 */
+    /** 流式读取覆盖层清单；没有清单（老版本资产）时返回空表。 */
     private static Map<String, PackageExpectation> readManifest(File overlayDir) throws IOException {
         Map<String, PackageExpectation> packages = new LinkedHashMap<>();
         File manifest = new File(overlayDir, MANIFEST_NAME);
         if (!manifest.isFile()) return packages;
-        for (String line : Files.readAllLines(manifest.toPath(), StandardCharsets.UTF_8)) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
-            String[] fields = trimmed.split("\t");
-            if (fields.length != 4) continue;
-            PackageExpectation plan = packages.get(fields[0]);
-            if (plan == null) {
-                plan = new PackageExpectation(fields[0], fields[1]);
-                packages.put(fields[0], plan);
+        try (BufferedReader reader = Files.newBufferedReader(manifest.toPath(), StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+                String[] fields = trimmed.split("\t");
+                if (fields.length != 4) continue;
+                PackageExpectation plan = packages.get(fields[0]);
+                if (plan == null) {
+                    plan = new PackageExpectation(fields[0], fields[1]);
+                    packages.put(fields[0], plan);
+                }
+                plan.files.add(new FileExpectation(fields[2], fields[3]));
             }
-            plan.files.add(new FileExpectation(fields[2], fields[3]));
         }
         return packages;
     }
@@ -248,13 +255,20 @@ public final class HarnessOverlay {
         return found;
     }
 
-    /** package.json 声明的版本；读不到时返回 null。 */
+    /** package.json 声明的版本；只读头部 4KB，读不到时返回 null。 */
     private static String installedVersion(File packageDir) {
         File manifest = new File(packageDir, "package.json");
         if (!manifest.isFile()) return null;
-        try {
+        try (InputStream in = Files.newInputStream(manifest.toPath())) {
+            byte[] head = new byte[4096];
+            int total = 0;
+            int n;
+            while (total < head.length
+                    && (n = in.read(head, total, head.length - total)) > 0) {
+                total += n;
+            }
             Matcher matcher = VERSION_FIELD.matcher(
-                    new String(Files.readAllBytes(manifest.toPath()), StandardCharsets.UTF_8));
+                    new String(head, 0, total, StandardCharsets.UTF_8));
             return matcher.find() ? matcher.group(1) : null;
         } catch (IOException e) {
             return null;
@@ -285,16 +299,20 @@ public final class HarnessOverlay {
     }
 
     /** 文件 sha256（小写十六进制）；不存在或读取失败时返回 null。 */
-    private static String sha256(File file) {
+    private static String sha256(File file, byte[] buffer) {
         if (file == null || !file.isFile()) return null;
         try (InputStream in = Files.newInputStream(file.toPath())) {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] buffer = new byte[8192];
             int read;
             while ((read = in.read(buffer)) > 0) digest.update(buffer, 0, read);
-            StringBuilder hex = new StringBuilder();
-            for (byte b : digest.digest()) hex.append(String.format("%02x", b));
-            return hex.toString();
+            byte[] raw = digest.digest();
+            char[] hex = new char[raw.length * 2];
+            for (int i = 0; i < raw.length; i++) {
+                int v = raw[i] & 0xFF;
+                hex[i * 2] = HEX_DIGITS[v >>> 4];
+                hex[i * 2 + 1] = HEX_DIGITS[v & 0x0F];
+            }
+            return new String(hex);
         } catch (Exception e) {
             return null;
         }

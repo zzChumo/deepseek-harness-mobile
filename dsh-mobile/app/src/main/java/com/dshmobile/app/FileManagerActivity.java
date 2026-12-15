@@ -79,17 +79,17 @@ public class FileManagerActivity extends Activity {
         bar.addView(pathView);
         root.addView(bar);
 
+        final int dp16 = Ui.dp(this, 16);
+        final int dp12 = Ui.dp(this, 12);
+        final int textColor = Ui.text(this);
         adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1) {
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
                 View v = super.getView(position, convertView, parent);
                 TextView tv = v.findViewById(android.R.id.text1);
-                tv.setTextColor(Ui.text(v.getContext()));
+                tv.setTextColor(textColor);
                 tv.setTextSize(15);
-                tv.setPadding(Ui.dp(FileManagerActivity.this, 16),
-                        Ui.dp(FileManagerActivity.this, 12),
-                        Ui.dp(FileManagerActivity.this, 16),
-                        Ui.dp(FileManagerActivity.this, 12));
+                tv.setPadding(dp16, dp12, dp16, dp12);
                 return v;
             }
         };
@@ -199,10 +199,12 @@ public class FileManagerActivity extends Activity {
                 .setTitle("删除")
                 .setMessage("确定删除 " + containerPath(f)
                         + (f.isDirectory() ? "（含全部内容）" : "") + " ？")
-                .setPositiveButton("删除", (d, w) -> {
-                    BootstrapInstaller.deleteRecursively(f);
-                    refresh();
-                })
+                .setPositiveButton("删除", (d, w) -> new Thread(() -> {
+                    ProotRunner.deletePath(this, f);
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) refresh();
+                    });
+                }, "dsh-fm-delete").start())
                 .setNegativeButton("取消", null)
                 .show();
     }
@@ -235,11 +237,15 @@ public class FileManagerActivity extends Activity {
     private static void copyFile(File src, File dest) throws IOException {
         try (InputStream in = Files.newInputStream(src.toPath());
              OutputStream out = new FileOutputStream(dest)) {
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                out.write(buf, 0, n);
-            }
+            copyStream(in, out);
+        }
+    }
+
+    private static void copyStream(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[32 * 1024];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            out.write(buf, 0, n);
         }
     }
 
@@ -286,11 +292,7 @@ public class FileManagerActivity extends Activity {
         try (InputStream in = getContentResolver().openInputStream(uri);
              OutputStream out = new FileOutputStream(dest)) {
             if (in == null) throw new IOException("无法读取所选文件");
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                out.write(buf, 0, n);
-            }
+            copyStream(in, out);
         }
     }
 

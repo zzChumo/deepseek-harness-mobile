@@ -200,11 +200,22 @@ public final class ChrootRunner {
         for (String arg : scriptArgs) {
             sb.append(' ').append(shQuote(arg));
         }
+        return buildRootShellCommand(env, sb.toString());
+    }
+
+    private static List<String> buildRootShellCommand(RootDetector.RootEnv env, String script) {
         List<String> cmd = new ArrayList<>();
         cmd.add(env.rootBin);
-        if (env.mountMaster) cmd.add("-M");
-        cmd.add("-c");
-        cmd.add(sb.toString());
+        if (env.provider == RootDetector.Provider.SUDO) {
+            cmd.add("-n");
+            cmd.add("sh");
+            cmd.add("-c");
+            cmd.add(script);
+        } else {
+            if (env.mountMaster) cmd.add("-M");
+            cmd.add("-c");
+            cmd.add(script);
+        }
         return cmd;
     }
 
@@ -228,20 +239,13 @@ public final class ChrootRunner {
         if (env == null || !env.isChroot()) return false;
         Process p = null;
         try {
-            List<String> cmd = new ArrayList<>();
-            cmd.add(env.rootBin);
-            if (env.provider == RootDetector.Provider.SUDO) {
-                cmd.add("-n");
-                cmd.add("sh");
-                cmd.add("-c");
-                cmd.add(script);
-            } else {
-                if (env.mountMaster) cmd.add("-M");
-                cmd.add("-c");
-                cmd.add(script);
-            }
-            ProcessBuilder pb = new ProcessBuilder(cmd);
+            ProcessBuilder pb = new ProcessBuilder(buildRootShellCommand(env, script));
             pb.redirectErrorStream(true);
+            // 直接丢弃输出到 /dev/null：既避免管道写满死锁，也无需额外分配读取线程与缓冲
+            File devNull = new File("/dev/null");
+            if (devNull.exists()) {
+                pb.redirectOutput(devNull);
+            }
             p = pb.start();
             boolean done = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
             if (!done) {

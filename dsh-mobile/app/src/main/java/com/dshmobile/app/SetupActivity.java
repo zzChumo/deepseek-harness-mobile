@@ -17,13 +17,20 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
+
 /** 首启安装向导：DeepSeek 风格，下载/解压/安装进度与日志。 */
 public class SetupActivity extends Activity implements BootstrapInstaller.Listener {
 
     /** 安装线程全局唯一标志：旋转屏幕/系统重建 Activity 会重跑 onCreate，
      *  没有它就会出现两个安装线程并发写同一 rootfs（issue #6）。 */
     private static volatile boolean installRunning;
+    private static final int MAX_LOG_CHARS = 60_000;
+    private static final int KEEP_LOG_CHARS = 45_000;
 
+    private final StringBuilder logBuffer = new StringBuilder();
+    private final Object logLock = new Object();
+    private boolean logFlushPending;
     private ProgressBar progress;
     private TextView stageText;
     private TextView logView;
@@ -32,6 +39,33 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
     private BootstrapInstaller installer;
     private Thread worker;
     private boolean done;
+
+    /** 弱引用包装监听器，避免安装后台线程在屏幕旋转/销毁后滞留旧 Activity 内存。 */
+    private static final class WeakListener implements BootstrapInstaller.Listener {
+        private final WeakReference<SetupActivity> ref;
+
+        WeakListener(SetupActivity a) {
+            this.ref = new WeakReference<>(a);
+        }
+
+        @Override
+        public void onStage(String stage, int percent) {
+            SetupActivity a = ref.get();
+            if (a != null) a.onStage(stage, percent);
+        }
+
+        @Override
+        public void onLog(String line) {
+            SetupActivity a = ref.get();
+            if (a != null) a.onLog(line);
+        }
+
+        @Override
+        public void onDone(boolean success, String error) {
+            SetupActivity a = ref.get();
+            if (a != null) a.onDone(success, error);
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -121,7 +155,7 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
             return;
         }
         installRunning = true;
-        installer = new BootstrapInstaller(this, this);
+        installer = new BootstrapInstaller(this, new WeakListener(this));
         worker = new Thread(() -> {
             try {
                 installer.run();
@@ -135,6 +169,7 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
     @Override
     public void onStage(String stage, int percent) {
         handler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
             progress.setProgress(percent, true);
             if (stage != null) {
                 stageText.setText(stage + "  " + percent + "%");
@@ -148,12 +183,33 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
 
     @Override
     public void onLog(String line) {
-        handler.post(() -> logView.append(line + "\n"));
+        boolean shouldSchedule;
+        synchronized (logLock) {
+            logBuffer.append(line).append('\n');
+            if (logBuffer.length() > MAX_LOG_CHARS) {
+                logBuffer.delete(0, logBuffer.length() - KEEP_LOG_CHARS);
+                logBuffer.insert(0, "…（早期日志已省略，完整内容见 install.log）\n");
+            }
+            shouldSchedule = !logFlushPending;
+            logFlushPending = true;
+        }
+        if (shouldSchedule) {
+            handler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                String snapshot;
+                synchronized (logLock) {
+                    logFlushPending = false;
+                    snapshot = logBuffer.toString();
+                }
+                logView.setText(snapshot);
+            }, 80);
+        }
     }
 
     @Override
     public void onDone(boolean success, String error) {
         handler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
             done = true;
             if (success) {
                 stageText.setText("安装完成 ✓");
@@ -164,6 +220,9 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
                 stageText.setTextColor(0xFFE54545);
                 actionBtn.setText("重试");
                 actionBtn.setOnClickListener(v -> {
+                    synchronized (logLock) {
+                        logBuffer.setLength(0);
+                    }
                     logView.setText("");
                     progress.setProgress(0);
                     stageText.setTextColor(Ui.PRIMARY);
@@ -173,5 +232,11 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
                 });
             }
         });
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (handler != null) handler.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 }

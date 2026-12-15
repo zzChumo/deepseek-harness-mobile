@@ -20,9 +20,11 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * 容器终端：在 proot Ubuntu 里跑一个持久 bash（管道收发，非 PTY）。
+ * 容器终端：在容器 Ubuntu 里跑一个持久 bash（管道收发，非 PTY）。
  * cd / 环境变量等状态在会话内保持；命令卡死时点「重启」杀掉整个 shell 重来。
  */
 public class TerminalActivity extends Activity {
@@ -34,11 +36,12 @@ public class TerminalActivity extends Activity {
     private static final int ACCENT = Color.parseColor("#58A6FF");
     private static final int DIVIDER = Color.parseColor("#30363D");
     /** 输出缓冲上限：超出后丢弃早期内容，防长任务刷屏撑爆内存。 */
-    private static final int MAX_BUFFER = 200_000;
-    private static final int KEEP_BUFFER = 150_000;
+    private static final int MAX_BUFFER = 80_000;
+    private static final int KEEP_BUFFER = 60_000;
 
     private final StringBuilder buffer = new StringBuilder();
     private final Object lock = new Object();
+    private final ExecutorService writer = Executors.newSingleThreadExecutor();
     private Handler handler;
     private ScrollView scroll;
     private TextView output;
@@ -198,42 +201,46 @@ public class TerminalActivity extends Activity {
         if (!cmd.isEmpty()) {
             append("$ " + cmd + "\n");
         }
-        new Thread(() -> {
+        writer.execute(() -> {
             try {
                 out.write((cmd + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
             } catch (IOException e) {
                 handler.post(() -> append("[写入失败: " + e.getMessage() + "]\n"));
             }
-        }, "dsh-term-write").start();
+        });
     }
 
     private void append(String s) {
+        boolean shouldSchedule;
         synchronized (lock) {
             buffer.append(s);
             if (buffer.length() > MAX_BUFFER) {
                 buffer.delete(0, buffer.length() - KEEP_BUFFER);
                 buffer.insert(0, "…（早期输出已截断）\n");
             }
+            shouldSchedule = !flushPending;
+            flushPending = true;
         }
-        scheduleFlush();
-    }
-
-    private void scheduleFlush() {
-        if (flushPending) return;
-        flushPending = true;
-        handler.post(() -> {
-            flushPending = false;
-            synchronized (lock) {
-                output.setText(buffer.toString());
-            }
-            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-        });
+        if (shouldSchedule) {
+            handler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                String text;
+                synchronized (lock) {
+                    flushPending = false;
+                    text = buffer.toString();
+                }
+                output.setText(text);
+                scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+            }, 60);
+        }
     }
 
     @Override
     protected void onDestroy() {
         stopShell();
+        writer.shutdownNow();
+        if (handler != null) handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 }

@@ -175,12 +175,7 @@ public final class ProotRunner {
         if (env.isChroot()) {
             return ChrootRunner.exec(ctx, env, inner, logFile, pidFile(ctx, pidTag));
         }
-        ensureExecutable(ctx);
-        ProcessBuilder pb = new ProcessBuilder(buildProotCommand(ctx, inner));
-        applyEnv(ctx, pb);
-        pb.redirectErrorStream(true);
-        pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
-        return pb.start();
+        return startProot(ctx, inner, logFile);
     }
 
     /** 以管道方式启动容器进程：调用方持有 stdin/stdout（交互式终端/Web 用），不落日志文件。 */
@@ -193,10 +188,17 @@ public final class ProotRunner {
         if (env.isChroot()) {
             return ChrootRunner.execPiped(ctx, env, inner, pidFile(ctx, pidTag));
         }
+        return startProot(ctx, inner, null);
+    }
+
+    private static Process startProot(Context ctx, List<String> inner, File logFile) throws IOException {
         ensureExecutable(ctx);
         ProcessBuilder pb = new ProcessBuilder(buildProotCommand(ctx, inner));
         applyEnv(ctx, pb);
         pb.redirectErrorStream(true);
+        if (logFile != null) {
+            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
+        }
         return pb.start();
     }
 

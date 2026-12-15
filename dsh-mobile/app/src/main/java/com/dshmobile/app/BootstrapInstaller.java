@@ -10,17 +10,19 @@ import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -48,6 +50,7 @@ public final class BootstrapInstaller {
     private static final String NODE_SERIES = "latest-v24.x";
     private static final int CONNECT_TIMEOUT = 15000;
     private static final int READ_TIMEOUT = 60000;
+    private static final int IO_BUFFER_SIZE = 32 * 1024;
 
     private final Context ctx;
     private final Prefs prefs;
@@ -56,7 +59,7 @@ public final class BootstrapInstaller {
 
     public BootstrapInstaller(Context ctx, Listener listener) {
         this.ctx = ctx.getApplicationContext();
-        this.prefs = Prefs.of(ctx);
+        this.prefs = Prefs.of(this.ctx);
         this.listener = listener;
     }
 
@@ -600,6 +603,8 @@ public final class BootstrapInstaller {
         int myUid = android.os.Process.myUid();
         int myPid = android.os.Process.myPid();
         boolean killed = false;
+        // 复用小缓冲读取 /proc 条目，避免为每个 PID 分配 64KB 堆内存
+        byte[] procBuf = new byte[4096];
         for (File entry : entries) {
             int pid;
             try {
@@ -609,9 +614,9 @@ public final class BootstrapInstaller {
             }
             if (pid == myPid) continue;
             try {
-                String status = readProcFile(new File(entry, "status"));
+                String status = readProcFile(new File(entry, "status"), procBuf);
                 if (status == null || parseUid(status) != myUid) continue;
-                String cmdline = readProcFile(new File(entry, "cmdline"));
+                String cmdline = readProcFile(new File(entry, "cmdline"), procBuf);
                 if (cmdline == null) continue;
                 if (cmdline.contains("apt-get") || cmdline.contains("/dpkg")
                         || cmdline.contains("unattended-upgrade")) {
@@ -634,9 +639,15 @@ public final class BootstrapInstaller {
     }
 
     /** 读 /proc 文本文件；cmdline 的 NUL 分隔符替换为空格。失败返回 null。 */
-    private static String readProcFile(File f) {
+    private static String readProcFile(File f, byte[] buf) {
         try (InputStream in = new FileInputStream(f)) {
-            return new String(readAll(in), StandardCharsets.UTF_8).replace('\0', ' ');
+            ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                if (out.size() >= 16_384) break;
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8).replace('\0', ' ');
         } catch (IOException e) {
             return null;
         }
@@ -668,7 +679,7 @@ public final class BootstrapInstaller {
         long total = conn.getContentLengthLong();
         try (InputStream in = new BufferedInputStream(conn.getInputStream());
              OutputStream out = new FileOutputStream(tmp)) {
-            byte[] buf = new byte[64 * 1024];
+            byte[] buf = new byte[IO_BUFFER_SIZE];
             long done = 0;
             int n;
             long lastReport = 0;
@@ -710,11 +721,12 @@ public final class BootstrapInstaller {
     private String fetchText(String url) throws IOException {
         HttpURLConnection conn = open(url);
         StringBuilder sb = new StringBuilder();
-        try (InputStream in = conn.getInputStream()) {
-            byte[] buf = new byte[8192];
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            char[] buf = new char[4096];
             int n;
-            while ((n = in.read(buf)) != -1) {
-                sb.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+            while ((n = r.read(buf)) != -1) {
+                sb.append(buf, 0, n);
             }
         } finally {
             conn.disconnect();
@@ -760,25 +772,19 @@ public final class BootstrapInstaller {
     /**
      * 解压 tar(.gz/.xz)。
      *
-     * @param gz       true 表示 gzip，false 表示 xz
+     * @param gz         true 表示 gzip，false 表示 xz
      * @param stripComps 剥掉的顶层目录层数
      */
     private void extractTar(File archive, File dest, boolean gz, int stripComps) throws IOException {
-        InputStream fis = new BufferedInputStream(new FileInputStream(archive));
-        InputStream cis = gz ? new GzipCompressorInputStream(fis) : new XZCompressorInputStream(fis);
-        try (TarArchiveInputStream tar = new TarArchiveInputStream(cis)) {
+        byte[] buf = new byte[IO_BUFFER_SIZE];
+        try (InputStream fis = new BufferedInputStream(new FileInputStream(archive));
+             InputStream cis = gz ? new GzipCompressorInputStream(fis) : new XZCompressorInputStream(fis);
+             TarArchiveInputStream tar = new TarArchiveInputStream(cis)) {
             TarArchiveEntry e;
             while ((e = tar.getNextEntry()) != null) {
                 checkCancelled();
-                String name = e.getName();
-                String[] parts = name.split("/");
-                List<String> kept = new ArrayList<>();
-                for (String part : parts) {
-                    if (!part.isEmpty() && !part.equals(".")) kept.add(part);
-                }
-                if (kept.size() <= stripComps) continue;
-                String rel = String.join("/", kept.subList(stripComps, kept.size()));
-                if (rel.isEmpty() || rel.contains("..")) continue;
+                String rel = stripPathComponents(e.getName(), stripComps);
+                if (rel == null || rel.contains("..")) continue;
                 File out = new File(dest, rel);
                 if (e.isDirectory()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -813,15 +819,8 @@ public final class BootstrapInstaller {
                     File parent = out.getParentFile();
                     //noinspection ResultOfMethodCallIgnored
                     parent.mkdirs();
-                    try (OutputStream fos = new FileOutputStream(out)) {
-                        byte[] buf = new byte[64 * 1024];
-                        int n;
-                        while ((n = tar.read(buf)) != -1) {
-                            fos.write(buf, 0, n);
-                        }
-                    }
-                    int mode = e.getMode();
-                    if ((mode & 0100) != 0) {
+                    copyStream(tar, out, buf);
+                    if ((e.getMode() & 0100) != 0) {
                         //noinspection ResultOfMethodCallIgnored
                         out.setExecutable(true, true);
                     }
@@ -830,128 +829,123 @@ public final class BootstrapInstaller {
         }
     }
 
-    /** deb = ar 包，取其中 data.tar.* 里的 bin/proot 与 libexec/proot/loader(32)。 */
+    /** 剥除路径前 stripComps 层目录并忽略 "." 与空段，避免 split/ArrayList 分配。 */
+    private static String stripPathComponents(String name, int stripComps) {
+        int len = name.length();
+        int i = 0;
+        int comp = 0;
+        StringBuilder sb = null;
+        while (i < len) {
+            while (i < len && name.charAt(i) == '/') i++;
+            if (i >= len) break;
+            int end = i;
+            while (end < len && name.charAt(end) != '/') end++;
+            int segLen = end - i;
+            if (!(segLen == 1 && name.charAt(i) == '.')) {
+                if (comp >= stripComps) {
+                    if (sb == null) {
+                        sb = new StringBuilder(len - i);
+                    } else {
+                        sb.append('/');
+                    }
+                    sb.append(name, i, end);
+                }
+                comp++;
+            }
+            i = end + 1;
+        }
+        return sb == null ? null : sb.toString();
+    }
+
+    /** deb = ar 包，流式定位并打开 data.tar.*，避免将整个 data.tar 读入堆内存。 */
+    private static TarArchiveInputStream openDebDataTar(ArArchiveInputStream ar) throws IOException {
+        ArArchiveEntry e;
+        while ((e = ar.getNextEntry()) != null) {
+            String name = e.getName();
+            if (name.startsWith("data.tar")) {
+                InputStream cis = name.endsWith(".xz")
+                        ? new XZCompressorInputStream(ar)
+                        : new GzipCompressorInputStream(ar);
+                return new TarArchiveInputStream(cis);
+            }
+        }
+        throw new IOException("deb 中未找到 data.tar");
+    }
+
+    /** 取 data.tar.* 里的 bin/proot 与 libexec/proot/loader(32)。 */
     private void extractProotFromDeb(File deb, File destDir) throws IOException {
+        byte[] buf = new byte[IO_BUFFER_SIZE];
+        int found = 0;
         try (ArArchiveInputStream ar = new ArArchiveInputStream(
-                new BufferedInputStream(new FileInputStream(deb)))) {
-            ArArchiveEntry e;
-            byte[] dataTar = null;
-            boolean xz = true;
-            while ((e = ar.getNextEntry()) != null) {
-                String name = e.getName();
-                if (name.startsWith("data.tar")) {
-                    xz = name.endsWith(".xz");
-                    dataTar = readAll(ar);
-                    break;
+                new BufferedInputStream(new FileInputStream(deb)));
+             TarArchiveInputStream tar = openDebDataTar(ar)) {
+            TarArchiveEntry te;
+            while ((te = tar.getNextEntry()) != null) {
+                if (te.isDirectory()) continue;
+                String name = te.getName();
+                String outName = null;
+                if (name.endsWith("/bin/proot")) {
+                    outName = "proot";
+                } else if (name.endsWith("/libexec/proot/loader")) {
+                    outName = "loader";
+                } else if (name.endsWith("/libexec/proot/loader32")) {
+                    outName = "loader32";
                 }
+                if (outName == null) continue;
+                copyStream(tar, new File(destDir, outName), buf);
+                found++;
             }
-            if (dataTar == null) {
-                throw new IOException("deb 中未找到 data.tar");
-            }
-            InputStream cis = xz
-                    ? new XZCompressorInputStream(new java.io.ByteArrayInputStream(dataTar))
-                    : new GzipCompressorInputStream(new java.io.ByteArrayInputStream(dataTar));
-            int found = 0;
-            try (TarArchiveInputStream tar = new TarArchiveInputStream(cis)) {
-                TarArchiveEntry te;
-                while ((te = tar.getNextEntry()) != null) {
-                    String name = te.getName();
-                    if (te.isDirectory()) continue;
-                    String outName = null;
-                    if (name.endsWith("/bin/proot")) {
-                        outName = "proot";
-                    } else if (name.endsWith("/libexec/proot/loader")) {
-                        outName = "loader";
-                    } else if (name.endsWith("/libexec/proot/loader32")) {
-                        outName = "loader32";
-                    }
-                    if (outName == null) continue;
-                    try (OutputStream fos = new FileOutputStream(new File(destDir, outName))) {
-                        byte[] buf = new byte[64 * 1024];
-                        int n;
-                        while ((n = tar.read(buf)) != -1) {
-                            fos.write(buf, 0, n);
-                        }
-                    }
-                    found++;
-                }
-            }
-            if (found == 0) {
-                throw new IOException("deb 中未找到 proot 二进制");
-            }
+        }
+        if (found == 0) {
+            throw new IOException("deb 中未找到 proot 二进制");
         }
     }
 
-    /** 从 deb 提取其中的 .so 库到 libDir（符号链接复制为实体文件）。 */
+    /** 从 deb 流式提取其中的 .so 库到 libDir（符号链接从磁盘复制为实体文件，零内存缓存）。 */
     private void extractLibsFromDeb(File deb, File libDir) throws IOException {
-        java.util.Map<String, byte[]> files = new java.util.HashMap<>();
+        byte[] buf = new byte[IO_BUFFER_SIZE];
+        java.util.Set<String> extracted = new java.util.LinkedHashSet<>();
         java.util.Map<String, String> symlinks = new java.util.HashMap<>();
         try (ArArchiveInputStream ar = new ArArchiveInputStream(
-                new BufferedInputStream(new FileInputStream(deb)))) {
-            ArArchiveEntry e;
-            byte[] dataTar = null;
-            boolean xz = true;
-            while ((e = ar.getNextEntry()) != null) {
-                String name = e.getName();
-                if (name.startsWith("data.tar")) {
-                    xz = name.endsWith(".xz");
-                    dataTar = readAll(ar);
-                    break;
-                }
-            }
-            if (dataTar == null) {
-                throw new IOException("deb 中未找到 data.tar");
-            }
-            InputStream cis = xz
-                    ? new XZCompressorInputStream(new java.io.ByteArrayInputStream(dataTar))
-                    : new GzipCompressorInputStream(new java.io.ByteArrayInputStream(dataTar));
-            try (TarArchiveInputStream tar = new TarArchiveInputStream(cis)) {
-                TarArchiveEntry te;
-                while ((te = tar.getNextEntry()) != null) {
-                    String name = te.getName();
-                    String base = name.substring(name.lastIndexOf('/') + 1);
-                    if (!base.contains(".so")) continue;
-                    if (te.isSymbolicLink()) {
-                        String tgt = te.getLinkName();
-                        symlinks.put(base, tgt.substring(tgt.lastIndexOf('/') + 1));
-                    } else if (!te.isDirectory()) {
-                        // TarArchiveInputStream 读到当前条目末尾即返回 -1
-                        files.put(base, readAll(tar));
-                    }
+                new BufferedInputStream(new FileInputStream(deb)));
+             TarArchiveInputStream tar = openDebDataTar(ar)) {
+            TarArchiveEntry te;
+            while ((te = tar.getNextEntry()) != null) {
+                String name = te.getName();
+                String base = name.substring(name.lastIndexOf('/') + 1);
+                if (!base.contains(".so")) continue;
+                if (te.isSymbolicLink()) {
+                    String tgt = te.getLinkName();
+                    symlinks.put(base, tgt.substring(tgt.lastIndexOf('/') + 1));
+                } else if (!te.isDirectory()) {
+                    copyStream(tar, new File(libDir, base), buf);
+                    extracted.add(base);
                 }
             }
         }
-        if (files.isEmpty()) {
+        if (extracted.isEmpty()) {
             throw new IOException("deb 中未找到 .so 库");
-        }
-        for (java.util.Map.Entry<String, byte[]> en : files.entrySet()) {
-            File out = new File(libDir, en.getKey());
-            try (OutputStream fos = new FileOutputStream(out)) {
-                fos.write(en.getValue());
-            }
         }
         // 符号链接（如 libtalloc.so.2 -> libtalloc.so.2.4.3）复制为实体文件
         for (java.util.Map.Entry<String, String> en : symlinks.entrySet()) {
-            byte[] target = files.get(en.getValue());
-            if (target != null && !files.containsKey(en.getKey())) {
-                File out = new File(libDir, en.getKey());
-                try (OutputStream fos = new FileOutputStream(out)) {
-                    fos.write(target);
+            String linkName = en.getKey();
+            File target = new File(libDir, en.getValue());
+            if (target.isFile() && !extracted.contains(linkName)) {
+                try (InputStream in = new FileInputStream(target)) {
+                    copyStream(in, new File(libDir, linkName), buf);
                 }
             }
         }
-        log("已提取库: " + files.keySet());
+        log("已提取库: " + extracted);
     }
 
-    /** InputStream.readAllBytes 需要 API 33+，minSdk 26 用手动读。 */
-    private static byte[] readAll(InputStream in) throws IOException {
-        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[64 * 1024];
-        int n;
-        while ((n = in.read(buf)) != -1) {
-            out.write(buf, 0, n);
+    private static void copyStream(InputStream in, File dest, byte[] buf) throws IOException {
+        try (OutputStream fos = new FileOutputStream(dest)) {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                fos.write(buf, 0, n);
+            }
         }
-        return out.toByteArray();
     }
 
     /**
