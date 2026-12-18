@@ -3,19 +3,33 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
-## [Unreleased]
+## [1.0.46-Alpha] - 2026-12-18
 
 ### Features
 
+- **mobile**: Add Shizuku proot runtime, adapt dsh 0.3.0-rc.2, fix container env preservation, and bump to 1.0.46-Alpha ([`3045f3c8`](https://github.com/zzChumo/deepseek-harness-mobile/commit/3045f3c89e3306c8526be9f990eb829a4d629713))
+
+## [1.0.45] - 2026-12-15
+
+### Features
+
+- **mobile**: Target SDK 36, switch M3 UI to filled, and migrate proot link2symlink files ([`149a56c2`](https://github.com/zzChumo/deepseek-harness-mobile/commit/149a56c2716031171bfdc9b001fbad0f54cf204d))
 - **mobile**: Add chroot runtime with proot fallback, Material 3 UI, and remove WebView ([`7cbe4986`](https://github.com/zzChumo/deepseek-harness-mobile/commit/7cbe498620b556f14139c309752179579b989344))
 
 ### Bug Fixes
 
+- **mobile**: Stop widening private file modes and self-heal .credentials.yaml and .gnupg ([`ad830918`](https://github.com/zzChumo/deepseek-harness-mobile/commit/ad830918622cef6a9678b7e26a95f520b9353b56))
+- **mobile**: Run chroot dsh web as dsh UID, prefer IPv4, clean orphan pids, and refresh task label ([`57b9fa35`](https://github.com/zzChumo/deepseek-harness-mobile/commit/57b9fa354d5332d59fb4af4694a46e9da9495918))
+- **mobile**: Preserve tar modes and sync dsh UID/setgid in chroot ([`36a3a075`](https://github.com/zzChumo/deepseek-harness-mobile/commit/36a3a0756f5b6409a32afa99e855de560fc9a591))
 - **mobile**: Define harnessTonalButtonStyle for Material 3 tonal buttons ([`66a1cba2`](https://github.com/zzChumo/deepseek-harness-mobile/commit/66a1cba294fac4be5d5b41c39ce106aa8eda7579))
 
 ### Performance
 
 - **mobile**: Reduce memory footprint and improve code readability ([`a0551ac5`](https://github.com/zzChumo/deepseek-harness-mobile/commit/a0551ac5aa4670328bf6524c751ba08a2ab710f9))
+
+### CI & Packaging
+
+- **mobile**: Add Mobile CI and automated changelog workflows ([`a0baffed`](https://github.com/zzChumo/deepseek-harness-mobile/commit/a0baffed508b90f2bd66a6796eefe3156f7338fc))
 
 ### Documentation
 
