@@ -1,68 +1,66 @@
-# Harness（dsh-mobile）
+# Harness（`dsh-mobile`）
 
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 Android 容器服务端与管理端：App 内置 Ubuntu 22.04 (aarch64) 容器运行 Node.js + `@deepseek-ai/dsh web` 与 SSH 服务，启动时自动检测 `su` / `sudo`（优先适配 KernelSU）以真 **chroot** 模式运行，无可用 root 时自动回退 **proot**；移除内置 WebView 界面，服务就绪后自动进入原生 Material 3 设置页管理容器。
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 Android 容器宿主与管理端：内置 Ubuntu 22.04 (aarch64) rootfs 运行 Node.js 24、`@deepseek-ai/dsh web` 与 OpenSSH 服务；启动时按 `su` / `sudo`（真 `chroot`）→ **Shizuku**（`UserService` + `proot`，运行于 `/data/local/tmp/dsh-mobile/bootstrap`）→ 本地回退顺序探测运行时环境。原内置 WebView 已移除，服务就绪后自动进入采用标准 Material 3 Filled 样式的控制界面（`SettingsActivity`）。
 
-## 功能
+## 技术特性
 
-- **chroot 优先 + proot 自动回退**：启动与安装期自动按 `su -M`（KernelSU / Magisk / APatch mount-master）→ `su` → 无密码 `sudo -n` 顺序探测 root 与 `chroot` 能力；具备权限时通过 `unshare -m` + `--make-rslave` 建立私有挂载命名空间运行真 `chroot`（绑定 `/dev`、`/dev/pts`、`/dev/shm`、`/proc`、`/sys`、`/tmp`），消除 proot 的系统调用兼容与性能损耗；无 root 时自动回退 `proot`
-- **内置 Ubuntu 容器**：运行完整 Ubuntu 22.04 (aarch64) rootfs 与 Node.js 24.9+，首启联网下载（rootfs + Node.js + dsh），默认走国内镜像（rootfs/Node/Termux/apt 用中科大源，npm 用 npmmirror）；安装阶段自动配置 `APT::Sandbox::User "root"` 与 `/etc/hosts` 适配 Android 内核网络限制
-- **干净工作目录**：dsh 的 HOME 与 cwd 是容器内独立的 `/home/dsh`（不用 `/root`，避免安装残留与 npm 缓存污染工作区）；chroot 模式下动态将容器内 `dsh` 用户 UID/GID 对齐到当前 App UID，并通过 `/home/dsh` setgid（`2755`）与 `umask 0002` 及 `/opt/node` 属主同步，保证 SSH 用户 `dsh`、root 进程与宿主机 App 侧读写均不发生权限冲突
-- **SD 卡目录映射**：外置 SD 卡 bind 到容器 `/mnt/sd` 和工作目录内 `/home/dsh/sd`；`/sdcard/dsh-shared` 兜底映射到 `/mnt/shared` 与 `/home/dsh/shared`，方便传入/传出文件
-- **Material 3 原生管理界面**：`MainActivity`（启动加载页）与 `SettingsActivity`（主管理页）采用标准 Material 3 控件与 **Material You** 动态取色（Android 12+ 自动跟随壁纸取色，Android 8–11 回退默认主题色）；服务就绪后自动从启动页跳转至设置页，集中管理运行模式探测、SD 映射、端口、服务启停/重启、SSH、后台保活、镜像源、运行/安装日志与容器重置
-- **内置容器终端与文件管理器**：原生 `TerminalActivity` 与 `FileManagerActivity` 可直接在容器 `/home/dsh` 下执行命令或导入导出文件
-- **前台服务保活**：容器由前台服务 `HarnessService` 持有，通知栏实时展示运行模式与端口并支持一键停止；`dsh web` 先启动，SSH 的 `openssh-server` 安装与启动在后台线程异步进行（写独立 `dsh-sshd.log`）
-- **插件自愈**：当 `dsh web` 因用户插件加载失败崩溃（`failed to import loader entry <id> (<pkg>)`）时，服务自动将该插件从 profile 的 `dsh.profile.bundles` 临时摘除并重启，保证服务可用
-- **容器 SSH**：`openssh-server` 随服务自启（仅监听 `127.0.0.1:8022`），已为 `dsh` 用户适配 Android `aid_inet`（3003）网络组；本机终端/Termux 可直接 `ssh dsh@127.0.0.1 -p 8022`（普通用户与 `root` 同密码均可登录），电脑可走 `adb forward`；密码首次自动生成，设置页可查看、复制与修改端口
-- **命令沙箱配置**：容器启动默认设置 `DSH_PERMISSION_MODE=danger-full-access`，避免手机容器内因缺少 bwrap/Landlock 导致命令被拒
-- **本仓库补丁包（harness overlay）**：APK 携带由 `dsh-mobile/tools/build-harness-overlay.mjs` 导出的 `assets/harness-overlay/`（含逐文件 sha256 清单与目标 harness 版本），安装与服务启动前自动核对版本并按哈希校验覆写容器内对应包（当前为 `@deepseek-ai/dsh-fs-local`）
+- **三阶调度（`chroot` → `proot · Shizuku` → 本地 `proot`）**：初始化与启动阶段按 `su -M`（KernelSU / Magisk / APatch mount-master）→ `su` → 非交互 `sudo -n` → `Shizuku UserService` 顺序探测。具备 root 时通过 `unshare -m` + `mount --make-rslave /` 运行原生 `chroot`；非 root 设备激活并授权 Shizuku 后，通过 `ShizukuShellService`（`u:r:shell:s0`，UID 2000）在 `/data/local/tmp/dsh-mobile/bootstrap` 托管容器与 `proot`（规避 `targetSdk = 36` 下 `untrusted_app` 私有目录 `exec` 限制），支持通过 `ParcelFileDescriptor` 管道代理终端交互、安装事件及文件管理操作。
+- **容器运行时构建**：部署完整 Ubuntu 22.04 (aarch64) rootfs 与 Node.js `^24.22.3 || >=26.13.1`，默认指向国内镜像（USTC Ubuntu Ports / Node.js / Termux 镜像及 `npmmirror`）；自动配置 `APT::Sandbox::User "root"`、`/etc/hosts`、实体 `/etc/resolv.conf` 与 IPv4 优先的 `/etc/gai.conf`，并设置 `NODE_OPTIONS=--dns-result-order=ipv4first` 以规避部分 Android VPN 下的 `tun0` IPv6 路由异常。
+- **权限模型与 `link2symlink` 迁移**：容器工作目录固定为 `/home/dsh`。`chroot` 模式下动态同步 `dsh` 用户的 UID/GID 至当前宿主 `AppUid`，加入 `aid_inet`（`3003`）组，结合 `/home/dsh` setgid（`2755`）、`umask 0002` 与 `/opt/node` 属主同步确保宿主机 App 与容器进程间可协同读写，同时自愈 `.dsh/.credentials.yaml`（`0600`）与 `.gnupg`（`0700`）。从 `proot` 切换至 `chroot` 时，自动执行 `dsh-migrate-l2s.cjs` 将 `--link2symlink` 生成的 `.l2s.*` 符号链接原子实体化为硬链接或普通文件，解决跨模式切换后的历史会话、附件及 pnpm 插件不可读问题。
+- **存储挂载**：外部存储目录（需授权 `MANAGE_EXTERNAL_STORAGE`）bind mount 至 `/mnt/sd` 及 `/home/dsh/sd`；`/sdcard/dsh-shared` 默认挂载至 `/mnt/shared` 及 `/home/dsh/shared`。
+- **Material 3 Filled 原生界面**：`MainActivity`（启动页）、`SettingsActivity`（主配置页）与 `FileManagerActivity`（容器文件管理）统一使用标准 Material 3 Filled 组件（Filled Card / Filled Button / Filled TextField）、Material Icons 与 Material You 动态取色（Android 12+）；全面适配 `targetSdk = 36` Edge-to-Edge 系统栏与输入法安全内边距。
+- **容器终端与文件管理**：`TerminalActivity` 提供基于管道的持久化 bash 会话；`FileManagerActivity` 支持容器文件树浏览、SAF 多文件导入、导出至 `/mnt/shared`、新建目录与递归删除。
+- **前台托管与自愈机制**：`HarnessService`（`foregroundServiceType="specialUse"`）以 `setpriv` 降权至 `dsh` UID 运行 `dsh web`，并在独立线程异步维护 `openssh-server`（日志分离至 `dsh-web.log` 与 `dsh-sshd.log`）。当 `dsh web` 因插件导入失败（兼容 0.2.x loader 行与 0.3.x `startupDiagnostic`）退出时，自动从 `dsh.profile.bundles` 隔离故障插件并重启，常规崩溃自动重拉上限为 5 次。
+- **容器 SSH 服务**：`openssh-server` 仅监听 `127.0.0.1:8022`（端口可配），首次读取时生成随机高熵密码并持久化；支持本机终端直连与 `adb forward` 端口转发，`dsh` 与 `root` 账户均可登录。
+- **沙箱策略与覆盖层同步**：容器环境注入 `DSH_PERMISSION_MODE=danger-full-access`；启动前解包 `assets/harness-overlay/`，按目标版本（当前为 `0.3.0-rc.2`）与 SHA-256 清单核对并原子覆盖容器中对应包文件（显式设置 `0644` 读权限），当前覆盖包为 `@deepseek-ai/dsh-fs-local`（注入无硬链接 `linkFileWithFallback` 降级）。
 
-## 使用
+## 使用说明
 
-1. 安装 APK，首次启动进入安装向导（`SetupActivity`），等待 rootfs、Node.js 24、`@deepseek-ai/dsh` 及 SSH 下载安装完成
-2. 之后每次打开应用，`MainActivity` 会先探测运行环境（`chroot · KernelSU` / `chroot` / `proot`）并拉起前台服务；服务 HTTP 就绪后自动进入 `SettingsActivity` 设置页
-3. 需要从本地浏览器或外部客户端访问 Web 后端时，服务默认监听 `http://127.0.0.1:3080`（端口可在设置页修改，认证日志位于 `dsh-web.log`）
-4. 需要 SD 卡映射：设置 → 开启「所有文件访问权限」→ 选择外置 SD 目录 → 重启服务
-5. 容器内访问宿主机文件：`/mnt/sd`（外置 SD）、`/mnt/shared`（共享存储 `dsh-shared`）；工作目录 `/home/dsh` 下的 `sd/` 与 `shared/` 是同样两个入口
-6. 划卡清任务后服务被杀是 OEM 行为：到 设置 → 后台保活 里将「忽略电池优化」加入白名单，并按引导开启「自启动 / 允许后台活动」
-7. 在 ROOT 权限变化（例如在 KernelSU 管理器中授予或收回权限）后，可在设置页点击「运行模式」重新探测并在重启服务后生效
+1. 安装 APK，首次运行进入 `SetupActivity` 完成 rootfs、Node.js 24、`@deepseek-ai/dsh` 及 `openssh-server` 部署。
+2. 常规启动由 `MainActivity` 探测运行环境并启动 `HarnessService`，轮询 `http://127.0.0.1:<port>/` 就绪后自动跳转至 `SettingsActivity`。
+3. 本地客户端或浏览器可直连 `http://127.0.0.1:3080`（默认端口，认证 URL 与日志输出至 `dsh-web.log`）。
+4. 外部存储挂载路径：在 **存储挂载** 中开启「所有文件访问权限」并选择外部目录，重启服务后可通过容器 `/mnt/sd`（`/home/dsh/sd`）及 `/mnt/shared`（`/home/dsh/shared`）读写宿主文件。
+5. 后台保活配置：在 **后台运行** 中开启电池优化豁免，并前往系统应用详情授予自启动及后台活动权限。
+6. 运行时切换：变更 KernelSU / `su` 授权后，在 **容器服务 → 运行时后端** 点击重新探测，随后重启服务即可切换后端。
 
-## 构建
+## 构建说明
 
-环境：JDK 17+、Android SDK 36（`compileSdk = 36`、`minSdk = 26`、`targetSdk = 28`，为满足 Android 10+ SELinux 对应用私有目录二进制 `exec` 的限制，不可升至 29+）、Gradle 9.5.0（自带 wrapper）、AGP 9.3.1。
+构建依赖：JDK 17+、Android SDK 36（`compileSdk = 36`、`minSdk = 26`、`targetSdk = 36`）、Gradle 9.5.0（wrapper）、AGP 9.3.1。
+
+> **SELinux 与非 Root 运行说明**：`targetSdk = 36` 下应用主体处于 `untrusted_app` 域，Android 10+ SELinux 会阻止直接在 `filesDir` 中执行 `proot`。非 root 设备可先启动 **Shizuku**（无线调试或 ADB 激活）并在应用内授予 Shizuku 权限，应用将自动切换至 `proot · Shizuku` 模式运行；如需纯离线免 Shizuku 回退，可自行在 `app/build.gradle.kts` 将 `targetSdk` 降回 `28`。
 
 ```bash
 cd dsh-mobile
 ./gradlew :app:assembleRelease
-# 输出 app/build/outputs/apk/release/app-release.apk
+# 输出路径：app/build/outputs/apk/release/app-release.apk
 ```
 
-注意：aarch64 Linux 主机（Google 只发布 x86_64 `aapt2`）需配合二进制转译执行 `aapt2`，可通过 `-Pandroid.aapt2FromMavenOverride=<wrapper脚本>` 覆盖（如本机无 `box64` 时使用 `qemu-x86_64` 包装脚本；x86_64 主机与 CI 直接构建即可）。签名配置在 `app/build.gradle.kts`（仓库自带调试级 `dsh-mobile.keystore`，正式发布请自行替换）。
+aarch64 Linux 构建主机需通过 `-Pandroid.aapt2FromMavenOverride=<wrapper_script>` 指定经转译的 `aapt2`（例如 `qemu-x86_64`）；x86_64 主机与 CI 环境无需额外参数。签名配置位于 `app/build.gradle.kts`（仓库内置调试签名密钥 `dsh-mobile.keystore`，正式分发请替换为独立发布密钥）。
 
-## 门禁（改工具脚本或补丁层后运行）
+## 验证门禁
 
-离线校验脚本位于 `dsh-mobile/tools/`：
+工具脚本与覆盖层离线检查位于 `dsh-mobile/tools/`：
 
 ```bash
-node dsh-mobile/tools/verify-tool-scripts.mjs       # 工具脚本语法校验
+node dsh-mobile/tools/verify-tool-scripts.mjs       # 校验 tools/*.mjs 语法
 ```
 
-修改 `dsh-mobile/tools/build-harness-overlay.mjs` 中的 `OVERLAY_PACKAGES` 后，依次执行：
+若变更了 `dsh-mobile/tools/build-harness-overlay.mjs` 中的 `OVERLAY_PACKAGES`，须按序重建并执行覆盖层回归检查：
 
 ```bash
 pnpm run build:lib:host
 node dsh-mobile/tools/build-harness-overlay.mjs
-node dsh-mobile/tools/verify-harness-overlay.mjs    # 需要 PATH 上有 javac
+node dsh-mobile/tools/verify-harness-overlay.mjs    # 需确保 PATH 中存在 javac
 ```
 
-## 结构
+## 类职责划分
 
-- `RootDetector` — 启动期与设置页探测 `su`（优先 KernelSU `-M`）/ `sudo`、busybox、`chroot` 与 `unshare -m` 能力，决定 `CHROOT` 或 `PROOT`
-- `ChrootRunner` — 生成并执行 `bootstrap/chroot-exec.sh`，在隔离挂载命名空间中挂载系统/存储目录并运行真 `chroot`，提供 pidfile 进程树清理、陈旧 apt 清理、属主同步及卸载删除
-- `ProotRunner` — 容器统一调度入口（有可用 root 走 `ChrootRunner`，否则自动回退 `proot`），负责启动 `dsh web` 与容器 `sshd`
-- `BootstrapInstaller` — 下载/解压 rootfs、proot（回退组件）、Node.js 24，配置 apt/hosts，安装 `@deepseek-ai/dsh` 与 SSH 并应用补丁包
-- `HarnessOverlay` + `HarnessOverlayAssets` — `assets/harness-overlay/` 补丁包按版本与 sha256 校验覆盖容器内包
-- `NodePtyFixer` — `node-pty` 原生模块（`pty.node`）自检与 `node-gyp` 重建
-- `HarnessService` — 前台服务持有容器进程，记录运行模式、隔离崩溃插件、退出自动重启（上限 5 次）
-- `MainActivity` — 标准 Material 3 启动加载页（Material You 动态取色），检测运行环境并等待服务就绪后自动跳转 `SettingsActivity`
-- `SettingsActivity` — 标准 Material 3 设置页（Material You 动态取色）：运行模式、SD 映射、端口、服务控制、SSH 信息、后台保活、镜像、日志、终端/文件管理器入口与重置
-- `SetupActivity` / `TerminalActivity` / `FileManagerActivity` — 首启安装向导、原生容器终端与宿主机/容器文件管理器
+- `RootDetector` — 探测 `su`（优先 KernelSU `-M`）、`sudo`、busybox、`chroot`、`unshare -m` 与 Shizuku 可用性，生成 `CHROOT` / `SHIZUKU_PROOT` / `PROOT` 运行时环境描述符。
+- `ShizukuBridge` / `ShizukuShellService` / `ShizukuProcess` / `IShizukuShellService` / `HarnessApp` — 封装 Shizuku 授权回调、手写 Binder 接口与 `UserService` 生命周期，在 `/data/local/tmp/dsh-mobile` 沙箱中执行 `proot` 进程、安装自愈与容器文件代理。
+- `ChrootRunner` — 维护 `bootstrap/chroot-exec.sh` 与 `dsh-migrate-l2s.cjs`，负责私有挂载命名空间搭建、真 `chroot` 执行、pidfile 进程树回收、`link2symlink` 实体化迁移、目录权限同步及卸载删除。
+- `ProotRunner` — 容器调度统一入口（`chroot` / `proot · Shizuku` / 本地 `proot` 分发），负责 `dsh web`（含 `setpriv` 降权与 UID 同步）及 `sshd` 进程启动。
+- `BootstrapInstaller` — 负责 rootfs、`proot` 回退组件、Node.js 24、`@deepseek-ai/dsh` 与 `openssh-server` 的下载、解压、权限还原及基础配置写入。
+- `HarnessOverlay` / `HarnessOverlayAssets` — `assets/harness-overlay/` 覆盖层解包、版本校验、SHA-256 比对与原子写入。
+- `NodePtyFixer` — 检测 `pty.node` 缺失并通过 `node-gyp` 离线/镜像回退重建 `node-pty` 原生模块。
+- `HarnessService` — Android 前台服务宿主，管理 `dsh web` 与 `sshd` 进程生命周期、通知状态更新、故障插件隔离及有限重拉。
+- `MainActivity` / `SettingsActivity` / `SetupActivity` / `TerminalActivity` / `FileManagerActivity` / `Ui` — 启动加载、配置管理、初始化部署、原生终端、容器文件管理及 Material 3 / SystemBar Insets 公共辅助类。

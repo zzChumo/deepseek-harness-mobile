@@ -111,19 +111,19 @@ public final class HarnessOverlay {
             for (PackageExpectation plan : manifest.values()) {
                 List<File> targets = installedPackageDirs(rootfsDir, plan.name);
                 if (targets.isEmpty()) {
-                    notes.add(plan.name + ": 容器内未找到该包，跳过");
+                    notes.add(plan.name + ": 未找到目标安装目录，跳过");
                     continue;
                 }
                 for (File target : targets) {
                     String where = plan.name + " @ " + relative(rootfsDir, target);
                     String installed = installedVersion(target);
                     if (installed == null) {
-                        notes.add(where + ": 读不到版本，跳过");
+                        notes.add(where + ": 无法解析版本号，跳过");
                         continue;
                     }
                     if (!installed.equals(plan.version)) {
-                        notes.add(where + ": 已安装 " + installed + " ≠ 覆盖层 " + plan.version
-                                + "，跳过（保留上游行为）");
+                        notes.add(where + ": 版本不匹配（installed=" + installed + ", overlay=" + plan.version
+                                + "），跳过");
                         continue;
                     }
                     int appliedHere = 0;
@@ -133,7 +133,7 @@ public final class HarnessOverlay {
                                 expectation.path.replace('/', File.separatorChar));
                         File destination = new File(target, expectation.path.replace('/', File.separatorChar));
                         if (!source.isFile()) {
-                            notes.add(where + ": 资产缺失 " + expectation.path);
+                            notes.add(where + ": 缺少覆盖层资产 " + expectation.path);
                             failed++;
                         } else if (expectation.sha256.equals(sha256(destination, hashBuf))) {
                             current++;
@@ -143,22 +143,22 @@ public final class HarnessOverlay {
                             applied++;
                             appliedHere++;
                         } else {
-                            notes.add(where + ": 覆盖后校验失败 " + expectation.path);
+                            notes.add(where + ": 写入后校验失败 " + expectation.path);
                             failed++;
                         }
                     }
-                    notes.add(where + ": 覆盖 " + appliedHere + " 个文件，已是最新 " + currentHere + " 个");
+                    notes.add(where + ": updated=" + appliedHere + ", unchanged=" + currentHere);
                 }
             }
             StringBuilder summary = new StringBuilder();
-            summary.append("harness overlay: 覆盖 ").append(applied)
-                    .append(" 个文件，已是最新 ").append(current)
-                    .append("，失败 ").append(failed)
-                    .append("，清单包数 ").append(manifest.size());
+            summary.append("overlay: updated=").append(applied)
+                    .append(", unchanged=").append(current)
+                    .append(", failed=").append(failed)
+                    .append(", packages=").append(manifest.size());
             for (String note : notes) summary.append("\n  ").append(note);
             return summary.toString();
         } catch (Exception e) {
-            return "harness overlay: 应用失败（保留上游 npm 包）: " + e;
+            return "overlay: 同步失败，保留上游包：" + e;
         }
     }
 

@@ -52,19 +52,60 @@ public final class BootstrapInstaller {
     private static final int READ_TIMEOUT = 60000;
     private static final int IO_BUFFER_SIZE = 32 * 1024;
 
+    static final class InstallConfig {
+        final String rootfsUrl;
+        final String nodeMirror;
+        final String npmRegistry;
+        final String sdPath;
+
+        InstallConfig(String rootfsUrl, String nodeMirror, String npmRegistry, String sdPath) {
+            this.rootfsUrl = (rootfsUrl == null || rootfsUrl.isEmpty())
+                    ? Prefs.DEFAULT_ROOTFS_URL : rootfsUrl;
+            this.nodeMirror = (nodeMirror == null || nodeMirror.isEmpty())
+                    ? Prefs.DEFAULT_NODE_MIRROR : nodeMirror;
+            this.npmRegistry = (npmRegistry == null || npmRegistry.isEmpty())
+                    ? Prefs.DEFAULT_NPM_REGISTRY : npmRegistry;
+            this.sdPath = (sdPath == null || sdPath.isEmpty()) ? null : sdPath;
+        }
+
+        static InstallConfig fromPrefs(Context ctx) {
+            Prefs p = Prefs.of(ctx);
+            return new InstallConfig(p.getRootfsUrl(), p.getNodeMirror(), p.getNpmRegistry(), p.getSdPath());
+        }
+    }
+
     private final Context ctx;
-    private final Prefs prefs;
+    private final File baseDir;
+    private final InstallConfig config;
+    private final boolean inShizukuService;
     private final Listener listener;
     private volatile boolean cancelled;
+    private volatile boolean delegatedToShizuku;
 
     public BootstrapInstaller(Context ctx, Listener listener) {
-        this.ctx = ctx.getApplicationContext();
-        this.prefs = Prefs.of(this.ctx);
+        Context app = ctx.getApplicationContext();
+        Context safeCtx = app != null ? app : ctx;
+        this.ctx = safeCtx;
+        this.baseDir = ProotRunner.baseDir(safeCtx);
+        this.config = InstallConfig.fromPrefs(safeCtx);
+        this.inShizukuService = false;
+        this.listener = listener;
+    }
+
+    BootstrapInstaller(Context ctx, File baseDir, InstallConfig config,
+                       boolean inShizukuService, Listener listener) {
+        this.ctx = ctx;
+        this.baseDir = baseDir;
+        this.config = config;
+        this.inShizukuService = inShizukuService;
         this.listener = listener;
     }
 
     public void cancel() {
         cancelled = true;
+        if (delegatedToShizuku) {
+            ShizukuBridge.cancelInstall();
+        }
     }
 
     private void stage(String s, int p) {
@@ -87,11 +128,13 @@ public final class BootstrapInstaller {
      * @return 展开后的覆盖层目录
      */
     private File extractHarnessOverlay() {
-        File destination = new File(ctx.getCacheDir(), "harness-overlay");
+        File destination = inShizukuService
+                ? new File(baseDir, "cache/harness-overlay")
+                : new File(ctx.getCacheDir(), "harness-overlay");
         try {
             return HarnessOverlayAssets.extract(ctx, destination);
         } catch (Exception e) {
-            log("⚠ harness 覆盖层资产展开失败（本次不做覆盖）: " + e);
+            log("[WARN] 覆盖层展开失败，已跳过：" + e);
             return destination;
         }
     }
@@ -109,7 +152,7 @@ public final class BootstrapInstaller {
         try {
             log(HarnessOverlay.apply(rootfs, overlayDir));
         } catch (Exception e) {
-            log("⚠ harness 覆盖层应用失败（继续使用上游 npm 包）: " + e);
+            log("[WARN] 覆盖层同步失败，保留上游包：" + e);
         }
     }
 
@@ -126,11 +169,23 @@ public final class BootstrapInstaller {
      * @return 对齐后容器内版本与目标一致时为 true
      */
     public static boolean alignHarnessVersion(Context ctx, String targetVersion, File logFile) {
+        return alignHarnessVersionForDir(ctx, ProotRunner.baseDir(ctx),
+                InstallConfig.fromPrefs(ctx), targetVersion, false, logFile);
+    }
+
+    static boolean alignHarnessVersionForDir(Context ctx, File baseDir, InstallConfig cfg,
+                                             String targetVersion, File logFile) {
+        return alignHarnessVersionForDir(ctx, baseDir, cfg, targetVersion, true, logFile);
+    }
+
+    private static boolean alignHarnessVersionForDir(Context ctx, File baseDir, InstallConfig cfg,
+                                                     String targetVersion, boolean inShizukuService,
+                                                     File logFile) {
         if (targetVersion == null) return false;
-        File rootfs = ProotRunner.rootfsDir(ctx);
+        File rootfs = new File(baseDir, "rootfs");
         if (targetVersion.equals(HarnessOverlay.installedHarnessVersion(rootfs))) return true;
-        appendLog(logFile, "[harness] 对齐 dsh 版本 → " + targetVersion);
-        BootstrapInstaller installer = new BootstrapInstaller(ctx, new Listener() {
+        appendLog(logFile, "[harness] 同步 @deepseek-ai/dsh -> " + targetVersion);
+        BootstrapInstaller installer = new BootstrapInstaller(ctx, baseDir, cfg, inShizukuService, new Listener() {
             @Override
             public void onStage(String stage, int percent) {
                 appendLog(logFile, "[harness] " + stage);
@@ -143,34 +198,56 @@ public final class BootstrapInstaller {
 
             @Override
             public void onDone(boolean success, String error) {
-                appendLog(logFile, success ? "[harness] 对齐完成" : "[harness] 对齐失败: " + error);
+                appendLog(logFile, success ? "[harness] 版本同步完成" : "[harness] 版本同步失败：" + error);
             }
         });
         try {
+            // 清理上次中断 npm 安装遗留的临时目录（保留现有 dsh 目录，离线失败时不受影响）
+            File scopeDir = new File(rootfs, "opt/node/lib/node_modules/@deepseek-ai");
+            File[] stale = scopeDir.listFiles();
+            if (stale != null) {
+                for (File f : stale) {
+                    if (f.getName().startsWith(".dsh-")) {
+                        if (inShizukuService) deleteRecursively(f);
+                        else ProotRunner.deletePath(ctx, f);
+                    }
+                }
+            }
             installer.runInContainer(Arrays.asList("/opt/node/bin/npm", "config", "set", "registry",
-                    installer.prefs.getNpmRegistry()), 0, 0);
+                    cfg.npmRegistry), 0, 0);
             installer.runInContainer(Arrays.asList("/opt/node/bin/npm", "install", "-g",
                     "@deepseek-ai/dsh@" + targetVersion), 0, 0);
-            ProotRunner.fixAppOwnedDirs(ctx);
+            if (!inShizukuService) ProotRunner.fixAppOwnedDirs(ctx);
         } catch (Exception e) {
-            appendLog(logFile, "[harness] 对齐失败（继续用容器内现有版本）: " + e);
+            appendLog(logFile, "[harness] 版本同步失败，保留现有版本：" + e);
             return false;
         }
         String aligned = HarnessOverlay.installedHarnessVersion(rootfs);
-        appendLog(logFile, "[harness] 对齐后版本 " + aligned);
+        appendLog(logFile, "[harness] 当前已安装版本：" + aligned);
         return targetVersion.equals(aligned);
     }
 
     /**
      * 已有容器升级 Node 24；升级会替换 /opt/node，随后由 harness 对齐流程重装 dsh。
      *
-     * @return Node 24.9+ 已就绪时为 true；下载或解压失败时返回 false
+     * @return Node 24.22.3+（或 >= 26.13.1）已就绪时为 true；下载或解压失败时返回 false
      */
     public static boolean ensureNode24(Context context, File logFile) {
-        File rootfs = ProotRunner.rootfsDir(context);
+        return ensureNode24ForDir(context, ProotRunner.baseDir(context),
+                InstallConfig.fromPrefs(context), false, logFile);
+    }
+
+    static boolean ensureNode24ForDir(Context context, File baseDir, InstallConfig cfg, File logFile) {
+        return ensureNode24ForDir(context, baseDir, cfg, true, logFile);
+    }
+
+    private static boolean ensureNode24ForDir(Context context, File baseDir, InstallConfig cfg,
+                                              boolean inShizukuService, File logFile) {
+        File rootfs = new File(baseDir, "rootfs");
         if (NodeRuntime.isSupported(rootfs)) return true;
-        appendLog(logFile, "[node] 升级 Node.js 到 24.x（当前 harness 要求 >=24.9）");
-        BootstrapInstaller installer = new BootstrapInstaller(context, new Listener() {
+        appendLog(logFile, "[node] 升级运行时至 Node.js 24.x（要求 >= 24.22.3）");
+        BootstrapInstaller installer = new BootstrapInstaller(
+                context, baseDir, cfg, inShizukuService, new Listener() {
             @Override
             public void onStage(String stage, int percent) {
                 appendLog(logFile, "[node] " + stage);
@@ -186,7 +263,7 @@ public final class BootstrapInstaller {
             }
         });
         try {
-            File downloads = new File(ProotRunner.baseDir(context), "dl");
+            File downloads = new File(baseDir, "dl");
             if (!downloads.isDirectory() && !downloads.mkdirs()) {
                 throw new IOException("无法创建下载目录: " + downloads);
             }
@@ -206,40 +283,146 @@ public final class BootstrapInstaller {
         download(nodeUrl, nodeTar, 45, 65);
         checkCancelled();
         stage("解压 Node.js 24", 66);
-        File nodeDir = new File(rootfs, "opt/node");
-        ProotRunner.deletePath(ctx, nodeDir);
-        mkdirsWithMode(nodeDir, rootfs, 0755);
-        extractTar(nodeTar, nodeDir, false, 1);
+        File optDir = new File(rootfs, "opt");
+        mkdirsWithMode(optDir, rootfs, 0755);
+        File nodeDir = new File(optDir, "node");
+        File stagingDir = new File(optDir, ".node-new");
+        deleteNodePath(stagingDir);
+        mkdirsWithMode(stagingDir, rootfs, 0755);
+        try {
+            extractTar(nodeTar, stagingDir, false, 1);
+            if (nodeDir.isDirectory()) {
+                if (!inShizukuService) {
+                    // chroot 下若曾由 root 全局装包，先将 /opt/node 属主对齐回 App UID，确保可迁移
+                    ProotRunner.fixAppOwnedDirs(ctx);
+                }
+                int preserved = migrateUserNodeGlobals(nodeDir, stagingDir);
+                if (preserved > 0) {
+                    log("已保留用户全局 npm 包/命令条目：" + preserved + " 项");
+                }
+                deleteNodePath(nodeDir);
+            }
+            if (!stagingDir.renameTo(nodeDir)) {
+                Files.move(stagingDir.toPath(), nodeDir.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException e) {
+            deleteNodePath(stagingDir);
+            throw e;
+        }
         log("Node.js 24 就绪");
+    }
+
+    private void deleteNodePath(File target) {
+        if (!target.exists() && !Files.isSymbolicLink(target.toPath())) return;
+        if (inShizukuService) {
+            deleteRecursively(target);
+        } else {
+            ProotRunner.deletePath(ctx, target);
+        }
+    }
+
+    /**
+     * 升级 /opt/node 时将原有用户全局 npm 包与 bin 入口迁移到新解压目录，
+     * 避免删除 /opt/node 导致用户通过 `npm install -g` 安装的 CLI 命令丢失。
+     * 跳过 Node 自带的核心包（npm / corepack）与核心可执行文件（node / npm / npx / corepack）。
+     */
+    private static int migrateUserNodeGlobals(File oldNodeDir, File newNodeDir) {
+        int moved = 0;
+        File oldMods = new File(oldNodeDir, "lib/node_modules");
+        File newMods = new File(newNodeDir, "lib/node_modules");
+        if (oldMods.isDirectory() && newMods.isDirectory()) {
+            File[] entries = oldMods.listFiles();
+            if (entries != null) {
+                for (File entry : entries) {
+                    String name = entry.getName();
+                    if ("npm".equals(name) || "corepack".equals(name)) continue;
+                    File dest = new File(newMods, name);
+                    if (dest.exists() || Files.isSymbolicLink(dest.toPath())) continue;
+                    try {
+                        Files.move(entry.toPath(), dest.toPath());
+                        moved++;
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+        File oldBin = new File(oldNodeDir, "bin");
+        File newBin = new File(newNodeDir, "bin");
+        if (oldBin.isDirectory() && newBin.isDirectory()) {
+            File[] bins = oldBin.listFiles();
+            if (bins != null) {
+                for (File entry : bins) {
+                    String name = entry.getName();
+                    if ("node".equals(name) || "npm".equals(name)
+                            || "npx".equals(name) || "corepack".equals(name)) {
+                        continue;
+                    }
+                    File dest = new File(newBin, name);
+                    if (dest.exists() || Files.isSymbolicLink(dest.toPath())) continue;
+                    try {
+                        Files.move(entry.toPath(), dest.toPath());
+                        moved++;
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+        return moved;
     }
 
     /** 执行完整安装流程。 */
     public void run() {
         try {
-            RootDetector.RootEnv rootEnv = RootDetector.detectFresh();
-            log("容器运行模式: " + rootEnv.summary());
+            RootDetector.RootEnv rootEnv = inShizukuService ? null : RootDetector.detectFresh();
+            if (!inShizukuService && rootEnv.isShizukuProot()) {
+                log("容器运行模式: " + rootEnv.summary());
+                delegatedToShizuku = true;
+                Listener forwarding = new Listener() {
+                    @Override
+                    public void onStage(String stage, int percent) {
+                        listener.onStage(stage, percent);
+                    }
 
-            File base = ProotRunner.baseDir(ctx);
+                    @Override
+                    public void onLog(String line) {
+                        listener.onLog(line);
+                    }
+
+                    @Override
+                    public void onDone(boolean success, String error) {
+                        if (success) Prefs.of(ctx).setSetupDone(true);
+                        listener.onDone(success, error);
+                    }
+                };
+                ShizukuBridge.runInstall(ctx, config, forwarding);
+                return;
+            }
+            if (inShizukuService) {
+                log("容器运行模式: proot（Shizuku · uid=" + android.os.Process.myUid() + "）");
+            } else {
+                log("容器运行模式: " + rootEnv.summary());
+            }
+
+            File base = baseDir;
             File dl = new File(base, "dl");
             //noinspection ResultOfMethodCallIgnored
             dl.mkdirs();
-            File rootfs = ProotRunner.rootfsDir(ctx);
+            File rootfs = new File(base, "rootfs");
 
             // 0. 宿主环境检查：部分 Android 15/16 设备是 16KB 页内核，
             //    4KB 对齐的 ELF（Ubuntu/Node 官方包）在上面 exec 直接 ENOEXEC
             long pageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
-            log("宿主内核页大小: " + pageSize + " 字节");
+            log("宿主内核页大小：" + pageSize + " B");
             if (pageSize == 16384) {
-                log("⚠ 这是 16KB 页设备：Ubuntu rootfs 与 Node.js 官方二进制为 4KB 对齐，"
-                        + "可能无法执行（Exec format error）；"
-                        + "proot 本体用 Termux 新版构建（16KB 对齐）不受影响。");
+                log("[WARN] 检测到 16KB 页内核：4KB 对齐的 Ubuntu/Node ELF 可能无法执行（ENOEXEC）。");
             }
 
             // 1. rootfs
             File rootfsTar = new File(dl, "ubuntu-base.tar.gz");
             if (!new File(rootfs, "bin/bash").isFile()) {
                 stage("下载 Ubuntu rootfs", 2);
-                download(prefs.getRootfsUrl(), rootfsTar, 2, 25);
+                download(config.rootfsUrl, rootfsTar, 2, 25);
                 checkCancelled();
                 stage("解压 rootfs", 26);
                 deleteRecursively(rootfs);
@@ -252,7 +435,7 @@ public final class BootstrapInstaller {
 
             // 2. proot（无 root 时的兜底后端；chroot 模式下同样尝试预装以便丢失 root 后无缝回退，
             //    但如果 Termux 源异常且当前处于 chroot 模式，不阻断安装流程）
-            File proot = ProotRunner.prootBin(ctx);
+            File proot = new File(base, "proot");
             File loader = new File(base, "loader");
             try {
                 if (!proot.isFile() || !loader.isFile()) {
@@ -279,7 +462,7 @@ public final class BootstrapInstaller {
                     long align = elfMaxAlign(proot);
                     log("proot ELF 对齐: " + align);
                     if (align >= 0 && align < 16384) {
-                        log("⚠ proot 二进制未按 16KB 对齐，在此设备上无法运行，请反馈此日志。");
+                        log("[WARN] proot ELF p_align=" + align + " < 16384，可能无法在 16KB 页内核运行。");
                     }
                 }
 
@@ -306,11 +489,11 @@ public final class BootstrapInstaller {
                     log("proot 依赖库已存在，跳过");
                 }
             } catch (Exception e) {
-                if (cancelled || !rootEnv.isChroot()) throw e;
-                log("⚠ proot 回退组件安装失败（当前使用 chroot，已忽略）: " + e.getMessage());
+                if (cancelled || inShizukuService || !rootEnv.isChroot()) throw e;
+                log("[WARN] proot 回退组件安装失败（当前为 chroot 模式，已跳过）：" + e.getMessage());
             }
 
-            // 3. Node.js -> rootfs/opt/node；dsh 0.2.2 起要求 Node >=24.9。
+            // 3. Node.js -> rootfs/opt/node；dsh 0.3.0-rc.2 要求 Node ^24.22.3 || >=26.13.1。
             if (!NodeRuntime.isSupported(rootfs)) {
                 installNode(rootfs, dl);
             } else {
@@ -350,8 +533,7 @@ public final class BootstrapInstaller {
                     }
                 }
                 if (!toolchainOk) {
-                    log("⚠ 编译工具链安装失败，已跳过。node-pty 会在服务启动时自动重试编译；"
-                            + "也可在网络好转后到设置里重置容器重装。");
+                    log("[WARN] 编译工具链安装失败，已跳过；服务启动前将尝试重建 node-pty。");
                 }
             } else {
                 log("编译工具链已存在，跳过");
@@ -368,8 +550,8 @@ public final class BootstrapInstaller {
             String installedVersion = HarnessOverlay.installedHarnessVersion(rootfs);
             if (!dshBin.isFile() || (targetVersion != null && !targetVersion.equals(installedVersion))) {
                 if (dshBin.isFile()) {
-                    stage("对齐 DeepSeek Harness 版本", 83);
-                    log("容器内 dsh " + installedVersion + " ≠ 补丁包目标 " + targetVersion + "，重装对齐");
+                    stage("同步 DeepSeek Harness 版本", 83);
+                    log("已安装 @deepseek-ai/dsh=" + installedVersion + "，目标版本=" + targetVersion + "，执行重装");
                 } else {
                     stage("安装 DeepSeek Harness", 83);
                 }
@@ -380,15 +562,16 @@ public final class BootstrapInstaller {
                 if (stale != null) {
                     for (File f : stale) {
                         if (f.getName().equals("dsh") || f.getName().startsWith(".dsh-")) {
-                            ProotRunner.deletePath(ctx, f);
+                            if (inShizukuService) deleteRecursively(f);
+                            else ProotRunner.deletePath(ctx, f);
                         }
                     }
                 }
                 runInContainer(Arrays.asList("/opt/node/bin/npm", "config", "set", "registry",
-                        prefs.getNpmRegistry()), 83, 85);
+                        config.npmRegistry), 83, 85);
                 checkCancelled();
                 runInContainer(Arrays.asList("/opt/node/bin/npm", "install", "-g", spec), 85, 96);
-                ProotRunner.fixAppOwnedDirs(ctx);
+                if (!inShizukuService) ProotRunner.fixAppOwnedDirs(ctx);
             } else {
                 log("dsh 已安装且版本一致（" + installedVersion + "），跳过");
             }
@@ -408,16 +591,19 @@ public final class BootstrapInstaller {
                 if (!new File(rootfs, "usr/bin/g++").isFile()) {
                     // 工具链步骤已被跳过/失败：这里必然编译不过，不硬失败——
                     // 服务启动前 HarnessService 会带工具链重试（网络恢复后自愈）
-                    log("⚠ 无编译工具链，跳过 node-pty 编译（服务启动时会自动重试）");
+                    log("[WARN] 缺少编译工具链，跳过 node-pty 构建（将在服务启动阶段重试）");
                 } else {
                     stage("编译 node-pty 原生模块", 97);
-                    log("node-pty 缺少 pty.node，正在容器内重建…");
-                    File installLog = new File(ProotRunner.baseDir(ctx), "install.log");
-                    if (!NodePtyFixer.fix(ctx, installLog)) {
-                        throw new IOException("node-pty 原生模块重建失败，请到设置查看日志");
+                    log("缺少 pty.node，正在执行 node-gyp rebuild…");
+                    File installLog = new File(base, "install.log");
+                    boolean fixed = inShizukuService
+                            ? NodePtyFixer.fixForDir(base, config.nodeMirror, config.sdPath, installLog)
+                            : NodePtyFixer.fix(ctx, installLog);
+                    if (!fixed) {
+                        throw new IOException("node-pty 原生模块重建失败，详见 install.log");
                     }
-                    ProotRunner.fixAppOwnedDirs(ctx);
-                    log("node-pty 原生模块就绪");
+                    if (!inShizukuService) ProotRunner.fixAppOwnedDirs(ctx);
+                    log("node-pty 原生模块构建完成");
                 }
             }
 
@@ -426,7 +612,7 @@ public final class BootstrapInstaller {
             ensureSshServer(rootfs);
             checkCancelled();
             stage("完成", 100);
-            prefs.setSetupDone(true);
+            if (!inShizukuService) Prefs.of(ctx).setSetupDone(true);
             listener.onDone(true, null);
         } catch (Exception e) {
             log("安装失败: " + e.getMessage());
@@ -462,7 +648,7 @@ public final class BootstrapInstaller {
                 log("SSH 服务安装失败（第 " + attempt + " 次）: " + e.getMessage());
             }
         }
-        log("⚠ SSH 服务安装失败，已跳过（服务启动时会自动重试补装）");
+        log("[WARN] openssh-server 安装失败，已跳过（将在服务启动阶段重试）");
     }
 
     /**
@@ -470,8 +656,20 @@ public final class BootstrapInstaller {
      * 失败只影响 SSH，不影响 Web 服务。日志追加到 logFile。
      */
     public static void ensureSshServerInstalled(Context ctx, File logFile) {
-        if (new File(ProotRunner.rootfsDir(ctx), "usr/sbin/sshd").isFile()) return;
-        BootstrapInstaller installer = new BootstrapInstaller(ctx, new Listener() {
+        ensureSshServerInstalledForDir(ctx, ProotRunner.baseDir(ctx),
+                InstallConfig.fromPrefs(ctx), false, logFile);
+    }
+
+    static void ensureSshServerInstalledForDir(Context ctx, File baseDir, InstallConfig cfg, File logFile) {
+        ensureSshServerInstalledForDir(ctx, baseDir, cfg, true, logFile);
+    }
+
+    private static void ensureSshServerInstalledForDir(Context ctx, File baseDir, InstallConfig cfg,
+                                                       boolean inShizukuService, File logFile) {
+        File rootfs = new File(baseDir, "rootfs");
+        if (new File(rootfs, "usr/sbin/sshd").isFile()) return;
+        BootstrapInstaller installer = new BootstrapInstaller(
+                ctx, baseDir, cfg, inShizukuService, new Listener() {
             @Override
             public void onStage(String stage, int percent) {
                 appendLog(logFile, "[ssh] " + stage);
@@ -487,11 +685,15 @@ public final class BootstrapInstaller {
             }
         });
         try {
-            installer.ensureSshServer(ProotRunner.rootfsDir(ctx));
-            appendLog(logFile, "[ssh] openssh-server 补装完成");
+            installer.ensureSshServer(rootfs);
+            appendLog(logFile, "[ssh] openssh-server 安装完成");
         } catch (Exception e) {
-            appendLog(logFile, "[ssh] 安装失败（不影响 Web 服务）: " + e.getMessage());
+            appendLog(logFile, "[ssh] openssh-server 安装失败（不影响 Web 服务）：" + e.getMessage());
         }
+    }
+
+    static void appendLogLine(File f, String line) {
+        appendLog(f, line);
     }
 
     private static void appendLog(File f, String line) {
@@ -582,9 +784,15 @@ public final class BootstrapInstaller {
 
     /** 在容器里执行命令，日志实时回调，并解析 npm 进度粗略推进百分比。 */
     private void runInContainer(List<String> inner, int pStart, int pEnd) throws IOException, InterruptedException {
-        File logFile = new File(ProotRunner.baseDir(ctx), "install.log");
-        ProcessBuilder pb = new ProcessBuilder(ProotRunner.buildCommand(ctx, inner));
-        ProotRunner.applyEnv(ctx, pb);
+        File logFile = new File(baseDir, "install.log");
+        ProcessBuilder pb;
+        if (inShizukuService) {
+            pb = new ProcessBuilder(ProotRunner.buildProotCommandForDir(baseDir, config.sdPath, inner));
+            ProotRunner.applyEnvForDir(baseDir, pb);
+        } else {
+            pb = new ProcessBuilder(ProotRunner.buildCommand(ctx, inner));
+            ProotRunner.applyEnv(ctx, pb);
+        }
         pb.redirectErrorStream(true);
         Process p = pb.start();
         long lastDot = 0;
@@ -630,7 +838,7 @@ public final class BootstrapInstaller {
      * 尚未启动任何 apt 进程，匹配到的必然是残留。
      */
     private void killStaleAptProcesses() {
-        if (ProotRunner.isChrootMode()) {
+        if (!inShizukuService && ProotRunner.isChrootMode()) {
             ChrootRunner.killStaleApt(ctx, RootDetector.get());
         }
         File[] entries = new File("/proc").listFiles();
@@ -786,18 +994,31 @@ public final class BootstrapInstaller {
         return pool + latest;
     }
 
-    /** 解析 Node v24 最新 linux-arm64 包地址。 */
+    /** 解析 Node v24 最新 linux-arm64 包地址，并校验版本满足 dsh 0.3.0-rc.2 引擎要求。 */
     private String resolveNodeUrl() throws IOException {
-        String base = prefs.getNodeMirror();
+        String base = config.nodeMirror;
         if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         String html = fetchText(base + "/" + NODE_SERIES + "/");
-        Matcher m = Pattern.compile("(node-v24\\.\\d+\\.\\d+)-linux-arm64\\.tar\\.xz").matcher(html);
+        Matcher m = Pattern.compile("(node-v24\\.(\\d+)\\.(\\d+))-linux-arm64\\.tar\\.xz").matcher(html);
         String latest = null;
+        int bestMinor = -1;
+        int bestPatch = -1;
         while (m.find()) {
-            latest = m.group(1);
+            int minor = Integer.parseInt(m.group(2));
+            int patch = Integer.parseInt(m.group(3));
+            if (minor > bestMinor || (minor == bestMinor && patch > bestPatch)) {
+                bestMinor = minor;
+                bestPatch = patch;
+                latest = m.group(1);
+            }
         }
         if (latest == null) {
             throw new IOException("未找到 Node linux-arm64 包");
+        }
+        if (!NodeRuntime.isSupportedVersion(NodeRuntime.REQUIRED_MAJOR, bestMinor, bestPatch)) {
+            throw new IOException("镜像源 Node.js 版本过低（" + latest
+                    + "，要求 >= 24." + NodeRuntime.REQUIRED_MINOR + "." + NodeRuntime.REQUIRED_PATCH
+                    + "），请更换 Node 镜像源（默认 USTC）");
         }
         return base + "/" + NODE_SERIES + "/" + latest + "-linux-arm64.tar.xz";
     }
@@ -1072,8 +1293,10 @@ public final class BootstrapInstaller {
     }
 
     static void deleteRecursively(File f) {
-        if (f == null || !f.exists()) return;
-        if (f.isDirectory()) {
+        if (f == null) return;
+        boolean isLink = Files.isSymbolicLink(f.toPath());
+        if (!isLink && !f.exists()) return;
+        if (!isLink && f.isDirectory()) {
             File[] kids = f.listFiles();
             if (kids != null) {
                 for (File k : kids) deleteRecursively(k);

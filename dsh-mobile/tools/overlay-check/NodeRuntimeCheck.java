@@ -10,8 +10,14 @@ public final class NodeRuntimeCheck {
         check(!NodeRuntime.isSupported(new File(scratch, "missing")), "missing runtime");
         check(!supported(scratch, "22.20.0"), "Node 22");
         check(!supported(scratch, "24.8.0"), "Node 24.8");
-        check(supported(scratch, "24.9.0"), "Node 24.9");
-        check(supported(scratch, "25.0.0"), "newer major");
+        check(!supported(scratch, "24.9.0"), "Node 24.9");
+        check(!supported(scratch, "24.22.2"), "Node 24.22.2");
+        check(supported(scratch, "24.22.3"), "Node 24.22.3");
+        check(supported(scratch, "24.24.0"), "Node 24.24.0");
+        check(!supported(scratch, "25.0.0"), "Node 25 (excluded by ^24.22.3 || >=26.13.1)");
+        check(!supported(scratch, "26.13.0"), "Node 26.13.0");
+        check(supported(scratch, "26.13.1"), "Node 26.13.1");
+        check(supported(scratch, "27.0.0"), "newer major");
         System.out.println("NODE_RUNTIME_CHECK=true");
     }
 

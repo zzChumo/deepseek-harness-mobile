@@ -113,7 +113,7 @@ public class TerminalActivity extends Activity {
         input = new EditText(this);
         input.setTextColor(FG);
         input.setHintTextColor(FG_DIM);
-        input.setHint("输入命令，回车执行");
+        input.setHint("输入 Shell 命令");
         input.setTextSize(13);
         input.setTypeface(Typeface.MONOSPACE);
         input.setSingleLine(true);
@@ -147,18 +147,20 @@ public class TerminalActivity extends Activity {
     private void startShell() {
         stopShell();
         if (!ProotRunner.isContainerReady(this)) {
-            append("容器尚未安装，请先完成初始化。\n");
+            append("[shell] 容器未初始化，请先完成环境部署。\n");
             return;
         }
         try {
-            shell = ProotRunner.execPiped(this, Arrays.asList("/bin/bash", "--noprofile", "--norc"), "dsh-term");
+            String launch = ProotRunner.buildLoadProfileEnvScript(ProotRunner.isChrootMode())
+                    + "exec /bin/bash --noprofile --norc";
+            shell = ProotRunner.execPiped(this, Arrays.asList("/bin/bash", "-c", launch), "dsh-term");
             stdin = shell.getOutputStream();
             Process p = shell;
             new Thread(() -> readLoop(p), "dsh-term-read").start();
-            append("已连接容器 shell（" + RootDetector.get().shortLabel()
-                    + " · 工作目录 /home/dsh；命令卡死可点「重启」中断）\n");
+            append("[shell] 会话已建立（" + RootDetector.get().shortLabel()
+                    + "，cwd=/home/dsh）\n");
         } catch (IOException e) {
-            append("启动 shell 失败: " + e.getMessage() + "\n");
+            append("[shell] 进程启动失败：" + e.getMessage() + "\n");
         }
     }
 
@@ -187,7 +189,7 @@ public class TerminalActivity extends Activity {
         }
         // 只有当前会话自然退出才提示（被「重启」替换掉的旧会话不刷提示）
         if (p == shell) {
-            append("\n[会话已结束，点「重启」重新连接]\n");
+            append("\n[shell] 进程已退出，点击「重启」重建会话\n");
         }
     }
 
@@ -196,7 +198,7 @@ public class TerminalActivity extends Activity {
         input.setText("");
         OutputStream out = stdin;
         if (shell == null || out == null || !shell.isAlive()) {
-            append("（shell 未连接，点右上角「重启」）\n");
+            append("[shell] 会话未就绪，请点击「重启」\n");
             return;
         }
         if (!cmd.isEmpty()) {
@@ -218,7 +220,7 @@ public class TerminalActivity extends Activity {
             buffer.append(s);
             if (buffer.length() > MAX_BUFFER) {
                 buffer.delete(0, buffer.length() - KEEP_BUFFER);
-                buffer.insert(0, "…（早期输出已截断）\n");
+                buffer.insert(0, "[output truncated]\n");
             }
             shouldSchedule = !flushPending;
             flushPending = true;

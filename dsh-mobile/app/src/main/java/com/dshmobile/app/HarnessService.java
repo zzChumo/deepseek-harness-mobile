@@ -24,9 +24,14 @@ public class HarnessService extends Service {
     private static final String CHANNEL_ID = "harness";
     private static final int NOTIF_ID = 1001;
     private static final int MAX_RESTART = 5;
-    /** dsh 插件加载失败行：命中即捕获括号里的包名。 */
+    /** dsh 插件加载失败行：兼容 0.1.x/0.2.x loader 行与 0.3.x startupDiagnostic 格式。 */
     private static final java.util.regex.Pattern BROKEN_PLUGIN =
-            java.util.regex.Pattern.compile("failed to import loader entry \\S+ \\(([^)]+)\\)");
+            java.util.regex.Pattern.compile(
+                    "(?:failed to import loader entry \\S+ \\(([^)]+)\\)|\\(([^)]+)\\):\\s*failed to import)");
+    private static final java.util.regex.Pattern FAILED_PLUGIN_PACKAGE =
+            java.util.regex.Pattern.compile("^\\s+Package:\\s+(\\S+)\\s*$");
+    private static final java.util.regex.Pattern FAILED_PLUGIN_IMPORT =
+            java.util.regex.Pattern.compile("^\\s+failed to import\\b");
 
     private static Process process;
     private static Process sshdProcess;
@@ -81,7 +86,7 @@ public class HarnessService extends Service {
             }, "dsh-harness-stop").start();
             return START_NOT_STICKY;
         }
-        startForegroundCompat(buildNotification("正在启动容器…"));
+        startForegroundCompat(buildNotification("正在启动容器服务…"));
         acquireWakeLock();
         wantRun = true;
         if (!isRunning()) {
@@ -94,32 +99,47 @@ public class HarnessService extends Service {
         Prefs prefs = Prefs.of(this);
         int restarts = 0;
         while (wantRun) {
-            File log = new File(ProotRunner.baseDir(this), "dsh-web.log");
+            File baseDir = ProotRunner.baseDir(this);
+            //noinspection ResultOfMethodCallIgnored
+            baseDir.mkdirs();
+            File log = new File(baseDir, "dsh-web.log");
             RootDetector.RootEnv env = RootDetector.get();
             appendServiceLog(log, "runtime", env.summary());
-            ProotRunner.ensureChrootWorkspacePerms(this);
-            // 从 proot 切入真 chroot 时，一次性将 proot --link2symlink 产生的宿主路径
-            // .l2s.* 符号链接实体化，修复历史会话、附件与 pnpm 插件无法读取的问题
-            if (ProotRunner.needsChrootLink2SymlinkMigration(this)) {
-                updateNotification("正在迁移容器符号链接…");
-                ProotRunner.migrateChrootLink2Symlinks(this, log);
+            if (env.isShizukuProot()) {
+                boolean allowAlign = alignAttempted;
+                alignAttempted = false;
+                updateNotification("正在同步运行时与覆盖层…");
+                ShizukuBridge.ensureRuntimeAndOverlay(this, allowAlign, log);
+                if (ShizukuBridge.needsNodePtyFix()) {
+                    updateNotification("正在重建 node-pty 原生模块…");
+                    boolean fixed = ShizukuBridge.fixNodePty(this, log);
+                    updateNotification(fixed
+                            ? "node-pty 重建完成，正在启动服务…"
+                            : "node-pty 重建失败，详见 dsh-web.log");
+                }
+            } else {
+                ProotRunner.ensureChrootWorkspacePerms(this);
+                // 从 proot 切入真 chroot 时，一次性将 proot --link2symlink 产生的宿主路径
+                // .l2s.* 符号链接实体化，修复历史会话、附件与 pnpm 插件无法读取的问题
+                if (ProotRunner.needsChrootLink2SymlinkMigration(this)) {
+                    updateNotification("正在迁移 link2symlink 符号链接…");
+                    ProotRunner.migrateChrootLink2Symlinks(this, log);
+                }
+                // 先完成 Node.js 运行时升级、dsh 版本对齐与覆盖层自愈，再检查新安装树的 node-pty。
+                ensureHarnessOverlay(log);
+                // 启动前自检 node-pty：pty.node 缺失时先就地重建再启动，避免无意义的崩溃-重启循环
+                if (NodePtyFixer.needsFix(ProotRunner.rootfsDir(this))) {
+                    updateNotification("正在重建 node-pty 原生模块…");
+                    boolean fixed = NodePtyFixer.fix(this, log);
+                    if (fixed) ProotRunner.fixAppOwnedDirs(this);
+                    updateNotification(fixed
+                            ? "node-pty 重建完成，正在启动服务…"
+                            : "node-pty 重建失败，详见 dsh-web.log");
+                }
             }
-            // 启动前自检 node-pty：pty.node 缺失时 dsh web 必崩（plugin tree
-            // failed to load），先就地修复再启动，避免无意义的崩溃-重启循环
-            if (NodePtyFixer.needsFix(ProotRunner.rootfsDir(this))) {
-                updateNotification("正在修复 node-pty 原生模块…");
-                boolean fixed = NodePtyFixer.fix(this, log);
-                if (fixed) ProotRunner.fixAppOwnedDirs(this);
-                updateNotification(fixed
-                        ? "node-pty 修复完成，正在启动…"
-                        : "node-pty 修复失败，请到设置查看日志");
-            }
-            // 覆盖层自愈：用户在容器里重装/升级过 dsh 会把本仓库的补丁包冲掉，
-            // 内容一致时这里不做任何写入。
-            ensureHarnessOverlay(log);
             final int port = prefs.getPort();
             try {
-                updateNotification("DeepSeek Harness 运行中（" + env.shortLabel() + "）· 端口 " + port);
+                updateNotification("运行中（" + env.shortLabel() + " · 127.0.0.1:" + port + "）");
                 // 先清理上次强杀 App 后可能残留的 chroot 孤儿进程，避免 EADDRINUSE 反复崩溃重启
                 ProotRunner.killStaleChrootProcess(this, "dsh-web");
                 // 先起 Web：容器 SSH 要 apt 装 openssh，网络差时可能耗时数十秒甚至
@@ -147,20 +167,20 @@ public class HarnessService extends Service {
                 String broken = brokenPlugin;
                 brokenPlugin = null;
                 if (broken != null && quarantined.add(broken) && quarantinePlugin(broken)) {
-                    updateNotification("插件 " + broken + " 与当前 dsh 不兼容，已临时禁用并重启");
+                    updateNotification("已隔离不兼容插件 " + broken + "，正在重启服务");
                     Thread.sleep(1000);
                     continue;
                 }
                 restarts++;
                 if (restarts > MAX_RESTART) {
-                    updateNotification("容器多次退出，已停止（详见日志）");
+                    updateNotification("服务连续异常退出，已停止自动重启（详见 dsh-web.log）");
                     break;
                 }
-                updateNotification("容器退出(" + code + ")，" + 3 + " 秒后重启…");
+                updateNotification("服务异常退出（exit=" + code + "），3s 后重试…");
                 Thread.sleep(3000);
             } catch (IOException e) {
                 running = false;
-                updateNotification("启动失败: " + e.getMessage());
+                updateNotification("服务启动失败：" + e.getMessage());
                 break;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -189,6 +209,7 @@ public class HarnessService extends Service {
         try (java.io.BufferedReader r = new java.io.BufferedReader(
                 new java.io.InputStreamReader(p.getInputStream(), "UTF-8"))) {
             String line;
+            String pendingFailedPkg = null;
             while ((line = r.readLine()) != null) {
                 if (w != null) {
                     try {
@@ -199,11 +220,24 @@ public class HarnessService extends Service {
                         // 单行写失败忽略，继续读
                     }
                 }
-                // dsh 0.1.5 插件加载失败会整树失败：
-                //   failed to import loader entry <id> (<pkg>): ...
-                // 记下包名，进程退出后隔离它。
+                // 单行导入失败：0.1.x/0.2.x 或 0.3.x inactiveDiagnostic
                 java.util.regex.Matcher m = BROKEN_PLUGIN.matcher(line);
-                if (m.find()) brokenPlugin = m.group(1);
+                if (m.find()) {
+                    String pkg = m.group(1) != null ? m.group(1) : m.group(2);
+                    if (pkg != null) brokenPlugin = pkg;
+                    pendingFailedPkg = null;
+                    continue;
+                }
+                // 0.3.x startupDiagnostic 多行格式：Package: <pkg> 后紧跟 failed to import
+                java.util.regex.Matcher pm = FAILED_PLUGIN_PACKAGE.matcher(line);
+                if (pm.matches()) {
+                    pendingFailedPkg = pm.group(1);
+                } else if (pendingFailedPkg != null) {
+                    if (FAILED_PLUGIN_IMPORT.matcher(line).find()) {
+                        brokenPlugin = pendingFailedPkg;
+                    }
+                    pendingFailedPkg = null;
+                }
             }
         } catch (Exception ignored) {
             // 进程结束/管道关闭：正常退出路径
@@ -227,32 +261,47 @@ public class HarnessService extends Service {
      * @return 确实修改了 profile 清单才返回 true
      */
     private boolean quarantinePlugin(String pkg) {
-        File manifest = new File(ProotRunner.homeDir(this), ".dsh/profiles/web/package.json");
-        if (!manifest.isFile()) return false;
         try {
+            if (ProotRunner.isShizukuProotMode()) {
+                String remotePath = ShizukuShellService.SHIZUKU_BASE
+                        + "/rootfs/home/dsh/.dsh/profiles/web/package.json";
+                byte[] raw = ShizukuBridge.readFileBytes(remotePath, 512 * 1024);
+                if (raw == null || raw.length == 0) return false;
+                String updated = removePluginFromManifest(
+                        new String(raw, java.nio.charset.StandardCharsets.UTF_8), pkg);
+                return updated != null && ShizukuBridge.writeFileBytes(
+                        remotePath, updated.getBytes(java.nio.charset.StandardCharsets.UTF_8), 0644);
+            }
+            File manifest = new File(ProotRunner.homeDir(this), ".dsh/profiles/web/package.json");
+            if (!manifest.isFile()) return false;
             String text = new String(java.nio.file.Files.readAllBytes(manifest.toPath()),
                     java.nio.charset.StandardCharsets.UTF_8);
-            org.json.JSONObject root = new org.json.JSONObject(text);
-            org.json.JSONObject deps = root.optJSONObject("dependencies");
-            if (deps == null || !deps.has(pkg)) return false;
-            org.json.JSONObject dsh = root.optJSONObject("dsh");
-            org.json.JSONObject profile = dsh == null ? null : dsh.optJSONObject("profile");
-            org.json.JSONArray bundles = profile == null ? null : profile.optJSONArray("bundles");
-            if (bundles == null) return false;
-            boolean removed = false;
-            for (int i = bundles.length() - 1; i >= 0; i--) {
-                if (pkg.equals(bundles.optString(i))) {
-                    bundles.remove(i);
-                    removed = true;
-                }
-            }
-            if (!removed) return false;
+            String updated = removePluginFromManifest(text, pkg);
+            if (updated == null) return false;
             java.nio.file.Files.write(manifest.toPath(),
-                    root.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    updated.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             return true;
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static String removePluginFromManifest(String text, String pkg) throws Exception {
+        org.json.JSONObject root = new org.json.JSONObject(text);
+        org.json.JSONObject deps = root.optJSONObject("dependencies");
+        if (deps == null || !deps.has(pkg)) return null;
+        org.json.JSONObject dsh = root.optJSONObject("dsh");
+        org.json.JSONObject profile = dsh == null ? null : dsh.optJSONObject("profile");
+        org.json.JSONArray bundles = profile == null ? null : profile.optJSONArray("bundles");
+        if (bundles == null) return null;
+        boolean removed = false;
+        for (int i = bundles.length() - 1; i >= 0; i--) {
+            if (pkg.equals(bundles.optString(i))) {
+                bundles.remove(i);
+                removed = true;
+            }
+        }
+        return removed ? root.toString(2) : null;
     }
 
     /**
@@ -261,7 +310,7 @@ public class HarnessService extends Service {
      * <p>容器内的 {@code @deepseek-ai/dsh} 来自 npm，用户重装或升级它之后覆盖就失效
      * 了；这里在每次启动前检查内容哈希，不一致才重新覆盖（一致时零写入）。
      *
-     * <p>dsh 0.2.2 要求 Node 24.9+，已有容器先升级 Node，再对齐 dsh（联网 npm
+     * <p>dsh 0.3.0-rc.2 要求 Node ^24.22.3 || >=26.13.1，已有容器先升级 Node，再对齐 dsh（联网 npm
      * 装包，只在本服务进程里尝试一次），最后走哈希覆盖。
      *
      * @param logFile 追加写覆盖摘要的服务日志
@@ -275,15 +324,15 @@ public class HarnessService extends Service {
             if (alignAttempted && targetVersion != null
                     && !targetVersion.equals(HarnessOverlay.installedHarnessVersion(rootfs))) {
                 alignAttempted = false;
-                updateNotification("正在对齐容器内 dsh 到 " + targetVersion + "…");
+                updateNotification("正在同步 @deepseek-ai/dsh 至 " + targetVersion + "…");
                 BootstrapInstaller.alignHarnessVersion(this, targetVersion, logFile);
             }
             if (!HarnessOverlay.needsApply(rootfs, overlayDir)) return;
-            updateNotification("正在应用本仓库补丁包…");
+            updateNotification("正在同步本地覆盖层（harness-overlay）…");
             ProotRunner.fixAppOwnedDirs(this);
             appendServiceLog(logFile, "harness-overlay", HarnessOverlay.apply(rootfs, overlayDir));
         } catch (Exception e) {
-            appendServiceLog(logFile, "harness-overlay", "harness 覆盖层自愈失败（继续使用上游 npm 包）: " + e);
+            appendServiceLog(logFile, "harness-overlay", "覆盖层同步失败，保留上游包：" + e);
         }
     }
 
@@ -312,14 +361,21 @@ public class HarnessService extends Service {
 
     /** 启动容器内 sshd：老容器没有就先联网补装（失败不影响 Web 服务）。 */
     private void startSshd(Prefs prefs, File log) {
-        BootstrapInstaller.ensureSshServerInstalled(this, log);
-        if (!new File(ProotRunner.rootfsDir(this), "usr/sbin/sshd").isFile()) return;
+        if (ProotRunner.isShizukuProotMode()) {
+            ShizukuBridge.ensureSshServerInstalled(this, log);
+            if (!ShizukuBridge.isFile(ShizukuShellService.SHIZUKU_BASE + "/rootfs/usr/sbin/sshd")) {
+                return;
+            }
+        } else {
+            BootstrapInstaller.ensureSshServerInstalled(this, log);
+            if (!new File(ProotRunner.rootfsDir(this), "usr/sbin/sshd").isFile()) return;
+        }
         if (sshdProcess != null && sshdProcess.isAlive()) return;
         ProotRunner.killStaleChrootProcess(this, "dsh-sshd");
         try {
             sshdProcess = ProotRunner.startSshd(this, prefs.getSshPort(), log);
         } catch (IOException e) {
-            updateNotification("SSH 启动失败: " + e.getMessage());
+            updateNotification("sshd 启动失败：" + e.getMessage());
         }
     }
 
@@ -355,9 +411,9 @@ public class HarnessService extends Service {
 
     private void createChannel() {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Harness 服务",
+        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "容器守护服务",
                 NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("DeepSeek Harness 容器运行状态");
+        ch.setDescription("DeepSeek Harness 容器运行时状态通知");
         nm.createNotificationChannel(ch);
     }
 

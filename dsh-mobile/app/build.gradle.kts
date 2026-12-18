@@ -13,8 +13,8 @@ android {
         // untrusted_app 私有目录 exec 限制，并完整适配 Android 15/16 Edge-to-Edge 与前台服务规范。
         // 注意：非 root 设备回退 proot 时，Android 10+ SELinux 会限制从 filesDir 直接 exec proot。
         targetSdk = 36
-        versionCode = 46
-        versionName = "1.0.45"
+        versionCode = 47
+        versionName = "1.0.46-Alpha"
     }
 
     lint {
@@ -52,4 +52,6 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 }

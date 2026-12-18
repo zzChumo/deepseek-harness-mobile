@@ -287,9 +287,9 @@ public final class ChrootRunner {
                     + "\n"
                     + "CHROOT_ENV=\"PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
                     + "if [ -n \"$BB\" ] && \"$BB\" --list 2>/dev/null | grep -qx chroot; then\n"
-                    + "  exec \"$BB\" chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access NODE_OPTIONS=--dns-result-order=ipv4first /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "  exec \"$BB\" chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access NODE_OPTIONS=--dns-result-order=ipv4first /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
                     + "else\n"
-                    + "  exec chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access NODE_OPTIONS=--dns-result-order=ipv4first /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
+                    + "  exec chroot \"$ROOTFS\" /usr/bin/env -i \"$CHROOT_ENV\" HOME=/home/dsh TERM=xterm-256color LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive DSH_PERMISSION_MODE=danger-full-access NODE_OPTIONS=--dns-result-order=ipv4first /bin/sh -c 'umask 0002; cd /home/dsh 2>/dev/null || true; exec \"$@\"' _ \"$@\"\n"
                     + "fi\n";
 
     private ChrootRunner() {
@@ -541,6 +541,9 @@ public final class ChrootRunner {
         File etcDir = new File(rootfs, "etc");
         File runDir = new File(rootfs, "run");
         File profileD = new File(etcDir, "profile.d");
+        File profileFile = new File(etcDir, "profile");
+        File environmentFile = new File(etcDir, "environment");
+        File bashrcFile = new File(etcDir, "bash.bashrc");
         File hostsFile = new File(etcDir, "hosts");
         File nsswitchFile = new File(etcDir, "nsswitch.conf");
         File resolvFile = new File(etcDir, "resolv.conf");
@@ -555,6 +558,10 @@ public final class ChrootRunner {
         boolean etcOk = !etcDir.exists() || hasMode(etcDir, 0755);
         boolean runOk = !runDir.exists() || hasMode(runDir, 0755);
         boolean profileDOk = !profileD.exists() || hasMode(profileD, 0755);
+        boolean profileFileOk = !profileFile.isFile() || isWorldReadable(profileFile);
+        boolean environmentFileOk = !environmentFile.isFile() || isWorldReadable(environmentFile);
+        boolean bashrcFileOk = !bashrcFile.isFile() || isWorldReadable(bashrcFile);
+        boolean profileDFilesOk = areDirFilesWorldReadable(profileD);
         boolean hostsOk = !hostsFile.exists() || hasMode(hostsFile, 0644);
         boolean nsswitchOk = !nsswitchFile.exists() || hasMode(nsswitchFile, 0644);
         boolean resolvOk = resolvFile.isFile()
@@ -567,6 +574,7 @@ public final class ChrootRunner {
         boolean tmpOk = hasMode(tmpDir, 01777);
         boolean homeReady = hasOwnerAndMode(homeDir, uid, 02755);
         if (rootOk && homeParentOk && optOk && etcOk && runOk && profileDOk
+                && profileFileOk && environmentFileOk && bashrcFileOk && profileDFilesOk
                 && hostsOk && nsswitchOk && resolvOk && gaiOk
                 && credsOk && gnupgOk && tmpOk && homeReady) {
             return;
@@ -580,6 +588,9 @@ public final class ChrootRunner {
         String qEtc = shQuote(etcDir.getAbsolutePath());
         String qRun = shQuote(runDir.getAbsolutePath());
         String qProfileD = shQuote(profileD.getAbsolutePath());
+        String qProfileFile = shQuote(profileFile.getAbsolutePath());
+        String qEnvironmentFile = shQuote(environmentFile.getAbsolutePath());
+        String qBashrcFile = shQuote(bashrcFile.getAbsolutePath());
         String qHosts = shQuote(hostsFile.getAbsolutePath());
         String qNsswitch = shQuote(nsswitchFile.getAbsolutePath());
         String qResolv = shQuote(resolvFile.getAbsolutePath());
@@ -606,6 +617,18 @@ public final class ChrootRunner {
         }
         if (!profileDOk) {
             sb.append("chmod 0755 ").append(qProfileD).append(" 2>/dev/null || true\n");
+        }
+        if (!profileFileOk) {
+            sb.append("[ -f ").append(qProfileFile).append(" ] && chmod 0644 ").append(qProfileFile).append(" 2>/dev/null || true\n");
+        }
+        if (!environmentFileOk) {
+            sb.append("[ -f ").append(qEnvironmentFile).append(" ] && chmod 0644 ").append(qEnvironmentFile).append(" 2>/dev/null || true\n");
+        }
+        if (!bashrcFileOk) {
+            sb.append("[ -f ").append(qBashrcFile).append(" ] && chmod 0644 ").append(qBashrcFile).append(" 2>/dev/null || true\n");
+        }
+        if (!profileDFilesOk) {
+            sb.append("for f in ").append(qProfileD).append("/*; do [ -f \"$f\" ] && chmod a+r \"$f\" 2>/dev/null || true; done\n");
         }
         if (!hostsOk) {
             sb.append("chmod 0644 ").append(qHosts).append(" 2>/dev/null || true\n");
@@ -681,6 +704,26 @@ public final class ChrootRunner {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static boolean isWorldReadable(File f) {
+        if (!f.exists()) return true;
+        try {
+            android.system.StructStat st = android.system.Os.stat(f.getAbsolutePath());
+            return (st.st_mode & 0444) == 0444;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean areDirFilesWorldReadable(File dir) {
+        if (!dir.isDirectory()) return true;
+        File[] files = dir.listFiles();
+        if (files == null) return true;
+        for (File f : files) {
+            if (f.isFile() && !isWorldReadable(f)) return false;
+        }
+        return true;
     }
 
     private static boolean hasOwnerAndMode(File f, int uid, int expectedMode) {

@@ -50,6 +50,18 @@ public class SettingsActivity extends AppCompatActivity {
     private int colorOnError;
     private int selectableBgResId;
 
+    private final Runnable shizukuPermCallback = () -> {
+        if (list == null || isFinishing() || isDestroyed()) return;
+        new Thread(() -> {
+            RootDetector.RootEnv fresh = RootDetector.detectFresh();
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                toast(fresh.summary() + (HarnessService.isRunning() ? "（重启服务后生效）" : ""));
+                refresh();
+            });
+        }, "dsh-shizuku-refresh").start();
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         DynamicColors.applyToActivityIfAvailable(this);
@@ -58,6 +70,7 @@ public class SettingsActivity extends AppCompatActivity {
         prefs = Prefs.of(this);
         resolveColors();
         buildUi();
+        ShizukuBridge.addPermissionCallback(shizukuPermCallback);
     }
 
     private void resolveColors() {
@@ -90,6 +103,7 @@ public class SettingsActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        ShizukuBridge.removePermissionCallback(shizukuPermCallback);
         if (list != null) list.removeCallbacks(null);
         super.onDestroy();
     }
@@ -122,12 +136,12 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void fillRows() {
-        // ---- SD 卡映射 ----
-        addHeader("SD 卡映射（容器 /mnt/sd）");
+        // ---- 存储挂载 ----
+        addHeader("存储挂载");
         LinearLayout sdCard = addCard();
         boolean allFiles = Environment.isExternalStorageManager();
         addRow(sdCard, "所有文件访问权限",
-                allFiles ? "已授权 ✓" : "未授权 — 点这里去开启",
+                allFiles ? "已授权" : "未授权（前往系统设置授予）",
                 v -> {
                     if (!Environment.isExternalStorageManager()) {
                         try {
@@ -140,20 +154,20 @@ public class SettingsActivity extends AppCompatActivity {
                     }
                 });
         sdCard.addView(makeDivider());
-        addRow(sdCard, "外置 SD 目录", sdDisplay(), v -> pickSdDir());
+        addRow(sdCard, "外部存储挂载点（/mnt/sd）", sdDisplay(), v -> pickSdDir());
         sdCard.addView(makeDivider());
-        addRow(sdCard, "共享存储兜底", "/sdcard/dsh-shared → /mnt/shared（自动创建）", null);
+        addRow(sdCard, "共享目录（/mnt/shared）", "/sdcard/dsh-shared -> /mnt/shared", null);
 
-        // ---- 服务 ----
-        addHeader("服务");
+        // ---- 容器服务 ----
+        addHeader("容器服务");
         LinearLayout svcCard = addCard();
-        addRow(svcCard, "Web 端口", String.valueOf(prefs.getPort()),
-                v -> promptPort("Web 端口", prefs.getPort(), p -> {
+        addRow(svcCard, "Web 监听端口", String.valueOf(prefs.getPort()),
+                v -> promptPort("Web 监听端口", prefs.getPort(), p -> {
                     prefs.setPort(p);
-                    toast("端口已保存，重启服务后生效");
+                    toast("配置已保存，重启服务后生效");
                 }));
         svcCard.addView(makeDivider());
-        addRow(svcCard, "服务状态", HarnessService.isRunning() ? "运行中" : "已停止", null);
+        addRow(svcCard, "运行状态", HarnessService.isRunning() ? "运行中" : "已停止", null);
         svcCard.addView(makeDivider());
         RootDetector.RootEnv rootEnv = RootDetector.getCached();
         if (rootEnv == null) {
@@ -164,10 +178,15 @@ public class SettingsActivity extends AppCompatActivity {
                 });
             }, "dsh-root-probe").start();
         }
-        addRow(svcCard, "运行模式（点击重新检测）",
-                rootEnv != null ? rootEnv.summary() : "正在检测 su / sudo…",
+        addRow(svcCard, "运行时后端",
+                rootEnv != null ? rootEnv.summary() : "正在探测 su / sudo / Shizuku…",
                 v -> {
-                    toast("正在重新检测 su / sudo…");
+                    if (ShizukuBridge.needsPermission()) {
+                        toast("正在请求 Shizuku 授权…");
+                        ShizukuBridge.requestPermission(2002);
+                        return;
+                    }
+                    toast("正在重新探测运行时环境…");
                     new Thread(() -> {
                         RootDetector.RootEnv fresh = RootDetector.detectFresh();
                         runOnUiThread(() -> {
@@ -216,37 +235,35 @@ public class SettingsActivity extends AppCompatActivity {
         brlp.topMargin = Ui.dp(this, 12);
         list.addView(btnRow, brlp);
 
-        // ---- 容器 SSH ----
-        addHeader("容器 SSH（随服务自启）");
+        // ---- SSH 服务 ----
+        addHeader("SSH 服务");
         LinearLayout sshCard = addCard();
-        addRow(sshCard, "连接方式",
-                "本机终端/Termux：ssh dsh@127.0.0.1 -p " + prefs.getSshPort()
-                        + "（普通用户，PATH 已带 node/npm；root 同密码也可登）；电脑：adb forward tcp:"
+        addRow(sshCard, "连接命令",
+                "本地：ssh dsh@127.0.0.1 -p " + prefs.getSshPort()
+                        + "（支持 dsh / root）\nADB 转发：adb forward tcp:"
                         + prefs.getSshPort() + " tcp:" + prefs.getSshPort(),
                 null);
         sshCard.addView(makeDivider());
-        addRow(sshCard, "用户名 / 密码", "dsh / " + prefs.getSshPassword() + "（点按复制密码）", v -> {
+        addRow(sshCard, "登录凭据", "dsh / " + prefs.getSshPassword() + "（点击复制密码）", v -> {
             android.content.ClipboardManager cm =
                     (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             cm.setPrimaryClip(android.content.ClipData.newPlainText("ssh", prefs.getSshPassword()));
-            toast("密码已复制");
+            toast("已复制至剪贴板");
         });
         sshCard.addView(makeDivider());
-        addRow(sshCard, "SSH 端口", String.valueOf(prefs.getSshPort()) + "（若与本机 Termux 冲突可改）",
-                v -> promptPort("SSH 端口", prefs.getSshPort(), p -> {
+        addRow(sshCard, "监听端口", "127.0.0.1:" + prefs.getSshPort(),
+                v -> promptPort("SSH 监听端口", prefs.getSshPort(), p -> {
                     prefs.setSshPort(p);
-                    toast("SSH 端口已保存，重启服务后生效");
+                    toast("配置已保存，重启服务后生效");
                 }));
 
-        // ---- 后台保活 ----
-        // 划卡清任务被杀是 OEM 行为（荣耀/MagicOS 默认杀整进程），App 侧只能
-        // 尽量降低被杀概率：电池优化白名单 + 引导用户开「自启动/允许后台活动」。
-        addHeader("后台保活（防止划卡后服务被杀）");
+        // ---- 后台运行 ----
+        addHeader("后台运行");
         LinearLayout keepCard = addCard();
         android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
         boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
-        addRow(keepCard, "忽略电池优化",
-                ignoring ? "已加入白名单 ✓" : "未加入 — 点这里去开启",
+        addRow(keepCard, "电池优化豁免",
+                ignoring ? "已启用" : "未启用（请求系统豁免）",
                 v -> {
                     android.os.PowerManager p = (android.os.PowerManager) getSystemService(POWER_SERVICE);
                     if (p != null && !p.isIgnoringBatteryOptimizations(getPackageName())) {
@@ -260,64 +277,64 @@ public class SettingsActivity extends AppCompatActivity {
                     }
                 });
         keepCard.addView(makeDivider());
-        addRow(keepCard, "自启动 / 允许后台活动",
-                "荣耀等机型必须手动开启，点这里跳到应用详情：耗电详情/启动管理 → 允许自启动、允许后台活动",
+        addRow(keepCard, "应用后台策略",
+                "前往系统应用详情配置自启动与后台活动权限",
                 v -> {
                     try {
                         Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
                         i.setData(Uri.parse("package:" + getPackageName()));
                         startActivity(i);
                     } catch (Exception e) {
-                        toast("无法打开应用详情页");
+                        toast("无法打开应用详情");
                     }
                 });
 
-        // ---- 镜像 ----
-        addHeader("下载镜像（下次安装生效）");
+        // ---- 软件源 ----
+        addHeader("软件源（重新初始化时生效）");
         LinearLayout mirrorCard = addCard();
-        addRow(mirrorCard, "rootfs 地址", prefs.getRootfsUrl(),
-                v -> editText("rootfs 地址", prefs.getRootfsUrl(), t -> {
+        addRow(mirrorCard, "Ubuntu rootfs URL", prefs.getRootfsUrl(),
+                v -> editText("Ubuntu rootfs URL", prefs.getRootfsUrl(), t -> {
                     prefs.setRootfsUrl(t.trim());
                     refresh();
                 }));
         mirrorCard.addView(makeDivider());
-        addRow(mirrorCard, "Node.js 镜像", prefs.getNodeMirror(),
-                v -> editText("Node.js 镜像", prefs.getNodeMirror(), t -> {
+        addRow(mirrorCard, "Node.js 镜像源", prefs.getNodeMirror(),
+                v -> editText("Node.js 镜像源", prefs.getNodeMirror(), t -> {
                     prefs.setNodeMirror(t.trim());
                     refresh();
                 }));
         mirrorCard.addView(makeDivider());
-        addRow(mirrorCard, "npm registry", prefs.getNpmRegistry(),
-                v -> editText("npm registry", prefs.getNpmRegistry(), t -> {
+        addRow(mirrorCard, "npm Registry", prefs.getNpmRegistry(),
+                v -> editText("npm Registry", prefs.getNpmRegistry(), t -> {
                     prefs.setNpmRegistry(t.trim());
                     refresh();
                 }));
 
-        // ---- 维护 ----
-        addHeader("维护");
-        MaterialButton fmBtn = filledButton("文件管理器（传入/导出）");
+        // ---- 工具与维护 ----
+        addHeader("工具与维护");
+        MaterialButton fmBtn = filledButton("容器文件管理");
         fmBtn.setOnClickListener(v -> startActivity(new Intent(this, FileManagerActivity.class)));
         list.addView(fmBtn, btnLp());
-        MaterialButton termBtn = filledButton("打开容器终端");
+        MaterialButton termBtn = filledButton("容器终端");
         termBtn.setOnClickListener(v -> startActivity(new Intent(this, TerminalActivity.class)));
         list.addView(termBtn, btnLp());
-        MaterialButton logBtn = filledButton("查看运行日志");
+        MaterialButton logBtn = filledButton("服务日志（dsh-web.log）");
         logBtn.setOnClickListener(v -> showLog("dsh-web.log"));
         list.addView(logBtn, btnLp());
-        MaterialButton installLogBtn = filledButton("查看安装日志");
+        MaterialButton installLogBtn = filledButton("初始化日志（install.log）");
         installLogBtn.setOnClickListener(v -> showLog("install.log"));
         list.addView(installLogBtn, btnLp());
 
         MaterialButton resetBtn = new MaterialButton(this);
-        resetBtn.setText("重置容器（删除全部数据）");
+        resetBtn.setText("重置容器");
         resetBtn.setBackgroundTintList(ColorStateList.valueOf(colorError));
         resetBtn.setTextColor(colorOnError);
         resetBtn.setRippleColor(ColorStateList.valueOf(
                 MaterialColors.layer(colorError, colorOnError, 0.16f)));
         resetBtn.setOnClickListener(v -> new MaterialAlertDialogBuilder(this)
                 .setTitle("重置容器")
-                .setMessage("将删除 Ubuntu 容器及其中全部数据，下次启动重新安装。确定？")
-                .setPositiveButton("重置", (d, w) -> {
+                .setMessage("该操作将删除容器 rootfs 及全部本地数据，并在下次启动时重新初始化。是否继续？")
+                .setPositiveButton("确认重置", (d, w) -> {
                     HarnessService.stopService(this);
                     new Thread(() -> {
                         ProotRunner.deletePath(this, ProotRunner.baseDir(this));
@@ -335,17 +352,17 @@ public class SettingsActivity extends AppCompatActivity {
 
     private String sdDisplay() {
         String sd = prefs.getSdPath();
-        if (sd == null) return "未设置（仅使用 /mnt/shared 兜底）";
-        return sd + (new File(sd).isDirectory() ? "" : "  （路径不存在！）");
+        if (sd == null) return "未配置（默认挂载 /mnt/shared）";
+        return sd + (new File(sd).isDirectory() ? "" : "（路径不存在）");
     }
 
     private void pickSdDir() {
         if (!Environment.isExternalStorageManager()) {
-            toast("请先开启「所有文件访问权限」");
+            toast("请先授予「所有文件访问权限」");
             return;
         }
         List<String> options = new ArrayList<>();
-        options.add("不映射（仅 /mnt/shared）");
+        options.add("禁用外部挂载（仅保留 /mnt/shared）");
         File[] vols = new File("/storage").listFiles();
         if (vols != null) {
             for (File v : vols) {
@@ -354,10 +371,10 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             }
         }
-        options.add("手动输入路径…");
+        options.add("自定义路径…");
         String[] items = options.toArray(new String[0]);
         new MaterialAlertDialogBuilder(this)
-                .setTitle("选择外置 SD 目录")
+                .setTitle("配置外部存储挂载点")
                 .setItems(items, (d, which) -> {
                     String sel = items[which];
                     if (which == 0) {
@@ -368,10 +385,10 @@ public class SettingsActivity extends AppCompatActivity {
                         //noinspection ResultOfMethodCallIgnored
                         new File(dir).mkdirs();
                         prefs.setSdPath(dir);
-                        toast("已映射 " + dir + " → /mnt/sd，重启服务生效");
+                        toast("已配置挂载点：" + dir + " -> /mnt/sd（重启服务后生效）");
                         refresh();
                     } else {
-                        editText("SD 目录完整路径",
+                        editText("宿主目录绝对路径",
                                 prefs.getSdPath() == null ? "" : prefs.getSdPath(),
                                 t -> {
                                     prefs.setSdPath(t.trim());
@@ -404,10 +421,10 @@ public class SettingsActivity extends AppCompatActivity {
 
     /** 仅 seek 读取日志文件尾部，避免超大日志整文件读入堆内存引发 OOM。 */
     private static String readLogTail(File f, int maxBytes) {
-        if (!f.isFile()) return "（暂无日志）";
+        if (!f.isFile()) return "暂无日志内容";
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             long len = raf.length();
-            if (len == 0) return "（暂无日志）";
+            if (len == 0) return "暂无日志内容";
             long start = Math.max(0L, len - maxBytes);
             raf.seek(start);
             byte[] buf = new byte[(int) (len - start)];
@@ -424,7 +441,7 @@ public class SettingsActivity extends AppCompatActivity {
             }
             return new String(buf, offset, buf.length - offset, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            return "读取失败: " + e.getMessage();
+            return "日志读取失败：" + e.getMessage();
         }
     }
 
@@ -439,7 +456,7 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             } catch (NumberFormatException ignored) {
             }
-            toast("端口无效");
+            toast("端口号无效（有效范围 1-65535）");
         });
     }
 

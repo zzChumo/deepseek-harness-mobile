@@ -26,6 +26,7 @@ public final class RootDetector {
 
     public enum Backend {
         CHROOT,
+        SHIZUKU_PROOT,
         PROOT
     }
 
@@ -33,7 +34,8 @@ public final class RootDetector {
         NONE,
         KERNELSU,
         SU,
-        SUDO
+        SUDO,
+        SHIZUKU
     }
 
     public static final class RootEnv {
@@ -54,9 +56,12 @@ public final class RootDetector {
         public final String rslaveSpec;
         /** 检测到的 su 版本信息（如 KernelSU 版本串），可能为空。 */
         public final String versionInfo;
+        /** Shizuku 服务端 UID（2000 shell 或 0 root）；非 Shizuku 模式为 -1。 */
+        public final int shizukuUid;
 
         RootEnv(Backend backend, Provider provider, String rootBin, boolean mountMaster,
-                String busyboxPath, boolean hasUnshare, String rslaveSpec, String versionInfo) {
+                String busyboxPath, boolean hasUnshare, String rslaveSpec, String versionInfo,
+                int shizukuUid) {
             this.backend = backend;
             this.provider = provider;
             this.rootBin = rootBin;
@@ -65,15 +70,25 @@ public final class RootDetector {
             this.hasUnshare = hasUnshare;
             this.rslaveSpec = rslaveSpec;
             this.versionInfo = versionInfo == null ? "" : versionInfo;
+            this.shizukuUid = shizukuUid;
         }
 
         public boolean isChroot() {
             return backend == Backend.CHROOT;
         }
 
+        public boolean isShizukuProot() {
+            return backend == Backend.SHIZUKU_PROOT;
+        }
+
         public String summary() {
+            if (isShizukuProot()) {
+                return "proot（Shizuku · " + (shizukuUid == 0 ? "root" : "shell") + "）";
+            }
             if (!isChroot()) {
-                return "proot（未检测到可用 root，已自动回退）";
+                return ShizukuBridge.needsPermission()
+                        ? "proot（Shizuku 未授权，点击请求授权）"
+                        : "proot（未检测到可用 root / Shizuku，回退模式）";
             }
             String p;
             switch (provider) {
@@ -87,13 +102,16 @@ public final class RootDetector {
                     p = versionInfo.isEmpty() ? "su" : "su · " + versionInfo;
                     break;
             }
-            String ns = hasUnshare ? "独立挂载命名空间" : "共享挂载命名空间";
+            String ns = hasUnshare ? "独立 mount ns" : "共享 mount ns";
             return "chroot（" + p + "，" + ns + "）";
         }
 
         public String shortLabel() {
-            if (!isChroot()) return "proot";
-            return provider == Provider.KERNELSU ? "chroot · KernelSU" : "chroot";
+            if (isChroot()) {
+                return provider == Provider.KERNELSU ? "chroot · KernelSU" : "chroot";
+            }
+            if (isShizukuProot()) return "proot · Shizuku";
+            return "proot";
         }
     }
 
@@ -195,7 +213,13 @@ public final class RootDetector {
             RootEnv env = probeSudo(bin);
             if (env != null) return env;
         }
-        return new RootEnv(Backend.PROOT, Provider.NONE, null, false, null, false, null, "");
+        // 3. 尝试 Shizuku UserService（u:r:shell:s0，绕开 targetSdk >= 29 untrusted_app exec 限制）
+        int shizukuUid = ShizukuBridge.probeUid();
+        if (shizukuUid >= 0) {
+            return new RootEnv(Backend.SHIZUKU_PROOT, Provider.SHIZUKU,
+                    null, false, null, false, null, "", shizukuUid);
+        }
+        return new RootEnv(Backend.PROOT, Provider.NONE, null, false, null, false, null, "", -1);
     }
 
     private static RootEnv probeSu(String bin, boolean mountMaster) {
@@ -259,7 +283,7 @@ public final class RootDetector {
         }
 
         Provider provider = isSudo ? Provider.SUDO : (ksu ? Provider.KERNELSU : Provider.SU);
-        return new RootEnv(Backend.CHROOT, provider, bin, mountMaster, bb, unshareOk, rslave, version);
+        return new RootEnv(Backend.CHROOT, provider, bin, mountMaster, bb, unshareOk, rslave, version, -1);
     }
 
     private static String readSuVersion(String bin) {

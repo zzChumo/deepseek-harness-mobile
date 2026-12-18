@@ -33,7 +33,22 @@ public class MainActivity extends AppCompatActivity {
     private Handler handler;
     private volatile boolean stopPolling;
     private volatile Thread pollThread;
+    private volatile boolean shizukuRequested;
     private int port;
+
+    private static final int REQ_SHIZUKU = 2001;
+    private final Runnable shizukuPermCallback = () -> {
+        if (handler == null || isFinishing() || isDestroyed()) return;
+        handler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (ShizukuBridge.isAuthorized()) {
+                detectAndStartService();
+            } else {
+                splashStatus.setText("Shizuku 授权未授予，回退探测…");
+                launchDetectedBackend(RootDetector.detectFresh());
+            }
+        });
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,6 +83,7 @@ public class MainActivity extends AppCompatActivity {
         }
 
         buildUi();
+        ShizukuBridge.addPermissionCallback(shizukuPermCallback);
         checkUpdate();
         detectAndStartService();
     }
@@ -112,9 +128,9 @@ public class MainActivity extends AppCompatActivity {
         String body = notes == null ? "" : notes.trim();
         if (body.length() > 500) body = body.substring(0, 500) + "…";
         new MaterialAlertDialogBuilder(this)
-                .setTitle("发现新版本 " + tag)
-                .setMessage(body.isEmpty() ? "当前 v" + currentVersion() + "，可更新到 " + tag + "。" : body)
-                .setPositiveButton("立即更新", (d, w) -> {
+                .setTitle("发现新版本：" + tag)
+                .setMessage(body.isEmpty() ? "当前版本：" + currentVersion() + "\n最新版本：" + tag : body)
+                .setPositiveButton("下载更新", (d, w) -> {
                     try {
                         // 固定名资产直链，浏览器下载后用户手动安装
                         startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
@@ -123,7 +139,7 @@ public class MainActivity extends AppCompatActivity {
                         android.widget.Toast.makeText(this, "无法打开下载链接", android.widget.Toast.LENGTH_SHORT).show();
                     }
                 })
-                .setNegativeButton("稍后", null)
+                .setNegativeButton("取消", null)
                 .show();
     }
 
@@ -196,7 +212,7 @@ public class MainActivity extends AppCompatActivity {
         box.addView(pb, plp);
 
         splashStatus = new TextView(this);
-        splashStatus.setText("正在启动容器…");
+        splashStatus.setText("正在初始化容器运行时…");
         splashStatus.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
         splashStatus.setTextColor(onSurfaceVariantColor);
         splashStatus.setGravity(Gravity.CENTER);
@@ -229,7 +245,7 @@ public class MainActivity extends AppCompatActivity {
         btns.addView(term);
 
         MaterialButton reinstall = new MaterialButton(this);
-        reinstall.setText("重新安装");
+        reinstall.setText("重新初始化");
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.leftMargin = Ui.dp(this, 12);
@@ -247,18 +263,34 @@ public class MainActivity extends AppCompatActivity {
         return fl;
     }
 
-    /** 启动时探测 su / sudo（优先 KernelSU），决定走 chroot 还是回退 proot，然后再拉起容器服务。 */
+    /** 启动时探测 su / sudo（优先 KernelSU）或 Shizuku，再拉起容器服务。 */
     private void detectAndStartService() {
-        splashStatus.setText("正在检测运行环境（su / sudo）…");
+        splashStatus.setText("正在探测容器运行时（su / sudo / Shizuku）…");
         new Thread(() -> {
             final RootDetector.RootEnv env = RootDetector.detectFresh();
             handler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                splashStatus.setText("正在启动容器（" + env.shortLabel() + "）…");
-                HarnessService.startService(MainActivity.this);
-                waitForServerAndLoad(env);
+                if (env.backend == RootDetector.Backend.PROOT
+                        && !shizukuRequested
+                        && ShizukuBridge.needsPermission()) {
+                    shizukuRequested = true;
+                    splashStatus.setText("正在请求 Shizuku 授权…");
+                    ShizukuBridge.requestPermission(REQ_SHIZUKU);
+                    return;
+                }
+                launchDetectedBackend(env);
             });
         }, "dsh-root-init").start();
+    }
+
+    private void launchDetectedBackend(final RootDetector.RootEnv env) {
+        if (env.backend == RootDetector.Backend.PROOT && android.os.Build.VERSION.SDK_INT >= 29) {
+            splashStatus.setText("未检测到 Root 或已授权的 Shizuku，当前无法以非 Root proot 启动");
+            return;
+        }
+        splashStatus.setText("正在启动容器服务（" + env.shortLabel() + "）…");
+        HarnessService.startService(MainActivity.this);
+        waitForServerAndLoad(env);
     }
 
     /** 后台轮询服务（真实 HTTP 请求），就绪后自动跳转设置页。 */
@@ -277,8 +309,8 @@ public class MainActivity extends AppCompatActivity {
                 handler.post(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         splashStatus.setText(HarnessService.isRunning()
-                                ? "容器已启动（" + mode + "），等待服务就绪… (" + left + "s)"
-                                : "正在启动容器（" + mode + "）… (" + left + "s)");
+                                ? "等待 HTTP 服务就绪（" + mode + "，" + left + "s）…"
+                                : "正在启动容器服务（" + mode + "，" + left + "s）…");
                     }
                 });
                 try {
@@ -294,7 +326,7 @@ public class MainActivity extends AppCompatActivity {
                     startActivity(new Intent(MainActivity.this, SettingsActivity.class));
                     finish();
                 } else {
-                    splashStatus.setText("等待超时（" + mode + "）。请到设置查看日志，或点“重新安装”。");
+                    splashStatus.setText("服务启动超时（" + mode + "）。请查看运行日志或重新初始化容器。");
                 }
             });
         }, "dsh-port-poll");
@@ -321,6 +353,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        ShizukuBridge.removePermissionCallback(shizukuPermCallback);
         stopPolling = true;
         Thread t = pollThread;
         pollThread = null;

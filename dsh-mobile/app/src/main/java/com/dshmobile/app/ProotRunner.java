@@ -8,17 +8,23 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-/** 容器执行统一入口：root（优先 KernelSU）下走 chroot，无 root 自动回退 proot。 */
+/** 容器执行统一入口：root 走 chroot，Shizuku 走 UserService proot，否则回退本地 proot。 */
 public final class ProotRunner {
 
     public static boolean isChrootMode() {
         return RootDetector.get().isChroot();
     }
 
-    /** 容器基本可用性检查：chroot 模式不依赖 proot 二进制。 */
+    public static boolean isShizukuProotMode() {
+        return RootDetector.get().isShizukuProot();
+    }
+
+    /** 容器基本可用性检查：chroot 不依赖 proot 二进制，Shizuku 模式检查 /data/local/tmp。 */
     public static boolean isContainerReady(Context ctx) {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isShizukuProot()) return ShizukuBridge.isContainerReady();
         if (!new File(rootfsDir(ctx), "bin/bash").isFile()) return false;
-        return isChrootMode() || prootBin(ctx).isFile();
+        return env.isChroot() || prootBin(ctx).isFile();
     }
 
     public static File pidFile(Context ctx, String tag) {
@@ -46,19 +52,34 @@ public final class ProotRunner {
     /** 设置 proot 进程所需的宿主侧环境变量（chroot 模式无需设置）。 */
     public static void applyEnv(Context ctx, ProcessBuilder pb) {
         if (isChrootMode()) return;
-        pb.environment().put("PROOT_TMP_DIR", tmpDir(ctx).getAbsolutePath());
-        if (libDir(ctx).isDirectory()) {
-            pb.environment().put("LD_LIBRARY_PATH", libDir(ctx).getAbsolutePath());
+        applyEnvForDir(baseDir(ctx), pb);
+    }
+
+    /** 按指定 bootstrap 目录设置 proot 运行时环境变量（供宿主与 Shizuku UserService 共用）。 */
+    static void applyEnvForDir(File baseDir, ProcessBuilder pb) {
+        pb.environment().put("PROOT_TMP_DIR", ensureTmpDir(baseDir).getAbsolutePath());
+        File libDir = new File(baseDir, "lib");
+        if (libDir.isDirectory()) {
+            pb.environment().put("LD_LIBRARY_PATH", libDir.getAbsolutePath());
         }
         // loader 必须显式指定：Termux proot 的编译内置路径指向 Termux 私有目录，跨 uid 不可读
-        File loader = new File(baseDir(ctx), "loader");
+        File loader = new File(baseDir, "loader");
         if (loader.isFile()) {
             pb.environment().put("PROOT_LOADER", loader.getAbsolutePath());
         }
+        File loader32 = new File(baseDir, "loader32");
+        if (loader32.isFile()) {
+            pb.environment().put("PROOT_LOADER_32", loader32.getAbsolutePath());
+        }
+        pb.environment().put("UV_USE_IO_URING", "0");
     }
 
     public static File tmpDir(Context ctx) {
-        File d = new File(baseDir(ctx), "tmp");
+        return ensureTmpDir(baseDir(ctx));
+    }
+
+    static File ensureTmpDir(File baseDir) {
+        File d = new File(baseDir, "tmp");
         //noinspection ResultOfMethodCallIgnored
         if (d.mkdirs() || d.isDirectory()) {
             BootstrapInstaller.chmodPath(d, 01777);
@@ -82,7 +103,10 @@ public final class ProotRunner {
      * 打开工作区选择器只能看到 sd/ 与 shared/ 两个 purposeful 的入口。
      */
     public static File homeDir(Context ctx) {
-        File rootfs = rootfsDir(ctx);
+        return ensureHomeDir(rootfsDir(ctx));
+    }
+
+    static File ensureHomeDir(File rootfs) {
         File d = new File(rootfs, "home/dsh");
         BootstrapInstaller.mkdirsWithMode(d, rootfs, 0755);
         return d;
@@ -106,14 +130,21 @@ public final class ProotRunner {
     }
 
     private static List<String> buildProotCommand(Context ctx, List<String> inner) {
-        Prefs prefs = Prefs.of(ctx);
+        return buildProotCommandForDir(baseDir(ctx), Prefs.of(ctx).getSdPath(), inner);
+    }
+
+    /** 基于指定 bootstrap 目录拼装 proot 启动命令（供宿主与 Shizuku UserService 共用）。 */
+    static List<String> buildProotCommandForDir(File baseDir, String sdPath, List<String> inner) {
+        File rootfs = new File(baseDir, "rootfs");
+        File proot = new File(baseDir, "proot");
+        File tmp = ensureTmpDir(baseDir);
         List<String> cmd = new ArrayList<>();
-        cmd.add(prootBin(ctx).getAbsolutePath());
+        cmd.add(proot.getAbsolutePath());
         cmd.add("--kill-on-exit");
         cmd.add("-0");
         cmd.add("--link2symlink");
         cmd.add("-r");
-        cmd.add(rootfsDir(ctx).getAbsolutePath());
+        cmd.add(rootfs.getAbsolutePath());
         cmd.add("-b");
         cmd.add("/dev");
         cmd.add("-b");
@@ -121,25 +152,24 @@ public final class ProotRunner {
         cmd.add("-b");
         cmd.add("/sys");
         cmd.add("-b");
-        cmd.add(tmpDir(ctx).getAbsolutePath() + ":/tmp");
+        cmd.add(tmp.getAbsolutePath() + ":/tmp");
 
         // 干净工作目录 /home/dsh（安装/dsh 运行都用它，/root 只留给系统）
-        File home = homeDir(ctx);
+        File home = ensureHomeDir(rootfs);
 
         // 外置 SD 卡映射 -> /mnt/sd，同时挂进工作目录 -> /home/dsh/sd（方便传入文件）
-        String sd = prefs.getSdPath();
-        if (sd != null && new File(sd).isDirectory()) {
-            new File(rootfsDir(ctx), "mnt/sd").mkdirs();
+        if (sdPath != null && !sdPath.isEmpty() && new File(sdPath).isDirectory()) {
+            new File(rootfs, "mnt/sd").mkdirs();
             cmd.add("-b");
-            cmd.add(sd + ":/mnt/sd");
+            cmd.add(sdPath + ":/mnt/sd");
             new File(home, "sd").mkdirs();
             cmd.add("-b");
-            cmd.add(sd + ":/home/dsh/sd");
+            cmd.add(sdPath + ":/home/dsh/sd");
         }
         // 共享存储兜底 -> /mnt/shared，同时 -> /home/dsh/shared
         File shared = sharedDir();
         if (shared.isDirectory()) {
-            new File(rootfsDir(ctx), "mnt/shared").mkdirs();
+            new File(rootfs, "mnt/shared").mkdirs();
             cmd.add("-b");
             cmd.add(shared.getAbsolutePath() + ":/mnt/shared");
             new File(home, "shared").mkdirs();
@@ -149,13 +179,15 @@ public final class ProotRunner {
 
         cmd.add("-w");
         cmd.add("/home/dsh");
-        // 剥掉宿主侧的 LD_LIBRARY_PATH（指向 proot 依赖库，容器内无意义）
+        // 清空宿主侧环境变量（env -i），防止 Android 的 LD_LIBRARY_PATH / CLASSPATH /
+        // BOOTCLASSPATH / TMPDIR 等泄漏进容器；proot 自身所需的 PROOT_* / LD_LIBRARY_PATH
+        // 在 exec /usr/bin/env 前已被 proot 进程读取完毕。
         cmd.add("/usr/bin/env");
-        cmd.add("-u");
-        cmd.add("LD_LIBRARY_PATH");
+        cmd.add("-i");
         cmd.add("PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         cmd.add("HOME=/home/dsh");
         cmd.add("TERM=xterm-256color");
+        cmd.add("LANG=C.UTF-8");
         cmd.add("DEBIAN_FRONTEND=noninteractive");
         // 禁用 dsh 命令沙箱：手机 proot 容器里 bwrap（需 unprivileged user
         // namespaces，Android 内核通常禁用）和 Landlock（需内核 5.13+ 且启用
@@ -165,6 +197,7 @@ public final class ProotRunner {
         // sandbox-policy 与 approval 都读这个环境变量作为部署级覆盖）。
         cmd.add("DSH_PERMISSION_MODE=danger-full-access");
         cmd.add("NODE_OPTIONS=--dns-result-order=ipv4first");
+        cmd.add("UV_USE_IO_URING=0");
         cmd.addAll(inner);
         return cmd;
     }
@@ -178,6 +211,9 @@ public final class ProotRunner {
         if (env.isChroot()) {
             return ChrootRunner.exec(ctx, env, inner, logFile, pidFile(ctx, pidTag));
         }
+        if (env.isShizukuProot()) {
+            return ShizukuBridge.execToLog(ctx, inner, logFile, pidTag);
+        }
         return startProot(ctx, inner, logFile);
     }
 
@@ -190,6 +226,9 @@ public final class ProotRunner {
         RootDetector.RootEnv env = RootDetector.get();
         if (env.isChroot()) {
             return ChrootRunner.execPiped(ctx, env, inner, pidFile(ctx, pidTag));
+        }
+        if (env.isShizukuProot()) {
+            return ShizukuBridge.startContainerProcess(ctx, inner, pidTag, true);
         }
         return startProot(ctx, inner, null);
     }
@@ -206,11 +245,15 @@ public final class ProotRunner {
         return pb.start();
     }
 
-    /** 终止容器进程：chroot 模式先按 pidfile 终止容器进程树，再销毁 Java 侧句柄。 */
+    /** 终止容器进程：chroot 按 pidfile、Shizuku 按 tag 清理进程树，再销毁 Java 侧句柄。 */
     public static void destroyProcess(Context ctx, Process p, String pidTag) {
         RootDetector.RootEnv env = RootDetector.get();
-        if (env.isChroot() && pidTag != null && !pidTag.isEmpty()) {
-            ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag));
+        if (pidTag != null && !pidTag.isEmpty()) {
+            if (env.isChroot()) {
+                ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag));
+            } else if (env.isShizukuProot()) {
+                ShizukuBridge.killByTag(pidTag);
+            }
         }
         if (p != null) {
             p.destroy();
@@ -225,11 +268,14 @@ public final class ProotRunner {
         }
     }
 
-    /** 清理上次强杀 App 后遗留的 chroot 孤儿进程（proot 模式无操作）。 */
+    /** 清理上次强杀 App 后遗留的 chroot / Shizuku 孤儿进程（本地 proot 模式无操作）。 */
     public static void killStaleChrootProcess(Context ctx, String pidTag) {
         RootDetector.RootEnv env = RootDetector.get();
-        if (env.isChroot() && pidTag != null && !pidTag.isEmpty()) {
+        if (pidTag == null || pidTag.isEmpty()) return;
+        if (env.isChroot()) {
             ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag));
+        } else if (env.isShizukuProot()) {
+            ShizukuBridge.killByTag(pidTag);
         }
     }
 
@@ -262,9 +308,18 @@ public final class ProotRunner {
         }
     }
 
-    /** 删除容器目录：chroot 模式下先按 root 卸载残留挂载再递归删除，失败或 proot 时走 Java 删除。 */
+    /** 删除容器目录：Shizuku 路径或 chroot 挂载分别安全清理；重置 baseDir 时同步清理 Shizuku 容器。 */
     public static void deletePath(Context ctx, File target) {
         if (target == null) return;
+        if (target.getAbsolutePath().startsWith(ShizukuShellService.SHIZUKU_ROOT)
+                && ShizukuBridge.isAuthorized()) {
+            ShizukuBridge.deletePath(target.getAbsolutePath());
+            return;
+        }
+        if (target.getAbsolutePath().equals(baseDir(ctx).getAbsolutePath())
+                && ShizukuBridge.isAuthorized()) {
+            ShizukuBridge.deletePath(ShizukuShellService.SHIZUKU_BASE);
+        }
         RootDetector.RootEnv env = RootDetector.get();
         if (env.isChroot() && ChrootRunner.deletePath(env, target)) {
             return;
@@ -286,16 +341,50 @@ public final class ProotRunner {
     }
 
     /**
+     * 生成容器内加载系统与用户环境变量的 bash 片段（供 {@link #startWeb} 与 {@link TerminalActivity} 共用）。
+     *
+     * <p>依次加载 {@code /etc/environment}、{@code /etc/profile}（含 {@code /etc/profile.d/*.sh}）、
+     * 用户登录脚本（{@code ~/.bash_profile}/{@code ~/.bash_login}/{@code ~/.profile}）与 {@code ~/.bashrc}，
+     * 加载期间使用当前 shell 的花括号重定向静音 stdout/stderr，避免 profile 噪音或后台辅助任务占用管道；
+     * 加载完成后兜底保证 {@code /opt/node/bin}、{@code DSH_PERMISSION_MODE}、{@code NODE_OPTIONS}
+     * 等容器必需变量就绪且不覆盖用户额外配置。
+     */
+    static String buildLoadProfileEnvScript(boolean chroot) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{ ");
+        sb.append("if [ -r /etc/environment ]; then set -a; . /etc/environment; set +a; fi; ");
+        sb.append("[ -r /etc/profile ] && . /etc/profile; ");
+        sb.append("if [ -r \"$HOME/.bash_profile\" ]; then . \"$HOME/.bash_profile\"; ");
+        sb.append("elif [ -r \"$HOME/.bash_login\" ]; then . \"$HOME/.bash_login\"; ");
+        sb.append("elif [ -r \"$HOME/.profile\" ]; then . \"$HOME/.profile\"; fi; ");
+        sb.append("[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"; ");
+        sb.append("} >/dev/null 2>&1 || true; ");
+        sb.append("export HOME=/home/dsh; ");
+        sb.append("case \":$PATH:\" in *\":/opt/node/bin:\"*) ;; *) export PATH=\"/opt/node/bin:$PATH\" ;; esac; ");
+        sb.append("export DSH_PERMISSION_MODE=\"${DSH_PERMISSION_MODE:-danger-full-access}\"; ");
+        sb.append("case \" ${NODE_OPTIONS:-} \" in *\"--dns-result-order=\"*) ;; *) export NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--dns-result-order=ipv4first\" ;; esac; ");
+        if (!chroot) {
+            sb.append("export UV_USE_IO_URING=\"${UV_USE_IO_URING:-0}\"; ");
+        }
+        return sb.toString();
+    }
+
+    /**
      * 启动 dsh web 服务进程。stdout 用管道交给调用方 pump（既落日志又抓认证
      * URL），因此不再直接重定向到文件。
      *
      * <p>chroot 模式下在对齐 dsh UID/GID 至当前 App UID 并加入 aid_inet(3003) 组后，
-     * 通过 {@code setpriv} 降权以 dsh（App UID）运行 dsh web，使其与 proot 模式及
-     * 宿主 App 命中同一套 Android VPN/防火墙策略路由，且写入 /home/dsh 不再产生 root 属主文件。
+     * 通过 {@code setpriv} 降权以 dsh（App UID）运行，再通过 bash 加载系统与用户环境变量
+     * 后 {@code exec dsh web}；proot / Shizuku 模式同样加载环境后 {@code exec dsh web}。
      */
     public static Process startWeb(Context ctx, int port) throws IOException {
-        if (isChrootMode()) {
+        boolean chroot = isChrootMode();
+        String webLaunch = buildLoadProfileEnvScript(chroot)
+                // 传 --no-open 避免尝试拉起宿主默认浏览器（容器里必然失败，且日志多一行噪音）。
+                + "exec dsh web --host 127.0.0.1 --port " + port + " --no-open";
+        if (chroot) {
             int appUid = android.os.Process.myUid();
+            String qLaunch = ChrootRunner.shQuote(webLaunch);
             List<String> inner = new ArrayList<>();
             inner.add("/bin/sh");
             inner.add("-c");
@@ -304,25 +393,20 @@ public final class ProotRunner {
                     + "  if id dsh >/dev/null 2>&1; then "
                     + "    exec setpriv --reuid=dsh --regid=dsh --init-groups -- "
                     + "      /usr/bin/env USER=dsh LOGNAME=dsh HOME=/home/dsh "
-                    + "      dsh web --host 127.0.0.1 --port " + port + " --no-open; "
+                    + "      /bin/bash -c " + qLaunch + "; "
                     + "  else "
                     + "    exec setpriv --reuid=" + appUid + " --regid=" + appUid + " --groups=3003 -- "
                     + "      /usr/bin/env USER=dsh LOGNAME=dsh HOME=/home/dsh "
-                    + "      dsh web --host 127.0.0.1 --port " + port + " --no-open; "
+                    + "      /bin/bash -c " + qLaunch + "; "
                     + "  fi; "
                     + "fi; "
-                    + "exec dsh web --host 127.0.0.1 --port " + port + " --no-open");
+                    + "exec /bin/bash -c " + qLaunch);
             return execPiped(ctx, inner, "dsh-web");
         }
         List<String> inner = new ArrayList<>();
-        inner.add("dsh");
-        inner.add("web");
-        inner.add("--host");
-        inner.add("127.0.0.1");
-        inner.add("--port");
-        inner.add(String.valueOf(port));
-        // 传 --no-open 避免尝试拉起宿主默认浏览器（容器里必然失败，且日志多一行噪音）。
-        inner.add("--no-open");
+        inner.add("/bin/bash");
+        inner.add("-c");
+        inner.add(webLaunch);
         return execPiped(ctx, inner, "dsh-web");
     }
 
@@ -380,9 +464,17 @@ public final class ProotRunner {
                 : "groupadd -f -g 3003 aid_inet >/dev/null 2>&1 || true; "
                 + "id dsh >/dev/null 2>&1 || useradd -d /home/dsh -s /bin/bash dsh; "
                 + "usermod -aG aid_inet dsh >/dev/null 2>&1 || true; ";
-        String profileContent = chroot
-                ? "export PATH=/opt/node/bin:$PATH\\nif [ \"$(id -u)\" = \"0\" ]; then umask 0002; fi\\n"
-                : "export PATH=/opt/node/bin:$PATH\\n";
+        StringBuilder profile = new StringBuilder();
+        profile.append("# Managed by dsh-mobile (custom env should go in /etc/profile.d/zz-*.sh or ~/.profile)\n");
+        profile.append("case \":$PATH:\" in *\":/opt/node/bin:\"*) ;; *) export PATH=\"/opt/node/bin:$PATH\" ;; esac\n");
+        profile.append("export DSH_PERMISSION_MODE=\"${DSH_PERMISSION_MODE:-danger-full-access}\"\n");
+        profile.append("case \" ${NODE_OPTIONS:-} \" in *\"--dns-result-order=\"*) ;; *) export NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--dns-result-order=ipv4first\" ;; esac\n");
+        if (chroot) {
+            profile.append("if [ \"$(id -u)\" = \"0\" ]; then umask 0002; fi\n");
+        } else {
+            profile.append("export UV_USE_IO_URING=\"${UV_USE_IO_URING:-0}\"\n");
+        }
+        String qProfile = ChrootRunner.shQuote(profile.toString());
         inner.add("mkdir -p /run/sshd && chown root:root /run/sshd 2>/dev/null || true; "
                 + "chmod 0755 /run/sshd 2>/dev/null || true; "
                 + "ssh-keygen -A >/dev/null 2>&1; "
@@ -390,7 +482,8 @@ public final class ProotRunner {
                 + "chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true; "
                 + userSync
                 + "echo 'dsh:" + pw + "' | chpasswd && echo 'root:" + pw + "' | chpasswd && "
-                + "printf '" + profileContent + "' > /etc/profile.d/dsh-node.sh && "
+                + "mkdir -p /etc/profile.d && "
+                + "printf '%s' " + qProfile + " > /etc/profile.d/dsh-node.sh && "
                 + "(chmod 0644 /etc/profile.d/dsh-node.sh 2>/dev/null || true) && "
                 + "exec /usr/sbin/sshd -D -e"
                 + " -o ListenAddress=127.0.0.1:" + port

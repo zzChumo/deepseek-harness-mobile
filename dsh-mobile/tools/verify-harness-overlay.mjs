@@ -12,7 +12,7 @@
  *
  * Scenarios:
  *   assets           nested APK assets extract and survive a repeated extraction
- *   node             the runtime check enforces the harness Node >=24.9 requirement
+ *   node             the runtime check enforces the harness Node ^24.22.3 || >=26.13.1 requirement
  *   hoisted          npm hoisted the patched package to the tree root
  *   nested           the CLI nests it, and a stale hoisted copy carries another
  *                    version that must stay untouched
@@ -121,7 +121,7 @@ async function main() {
     const assetsOut = run('java', ['-cp', classesDir, 'com.dshmobile.app.OverlayAssetsCheck', overlayDir, join(scratch, 'extracted-overlay')], { encoding: 'utf8' })
     check(assetsOut.includes('OVERLAY_ASSETS_EXTRACT=true'), '嵌套资产目录可展开，重复展开仍逐字节一致')
     const nodeOut = run('java', ['-cp', classesDir, 'com.dshmobile.app.NodeRuntimeCheck', join(scratch, 'node-runtime')], { encoding: 'utf8' })
-    check(nodeOut.includes('NODE_RUNTIME_CHECK=true'), 'Node 版本检查拒绝 22/24.8，接受 24.9 及更新主版本')
+    check(nodeOut.includes('NODE_RUNTIME_CHECK=true'), 'Node 版本检查按 ^24.22.3 || >=26.13.1 拒绝旧版本与 25.x，接受 24.22.3+ / 26.13.1+')
 
     console.log('\nscenario: hoisted package')
     const hoistedRootfs = join(scratch, 'hoisted-rootfs')

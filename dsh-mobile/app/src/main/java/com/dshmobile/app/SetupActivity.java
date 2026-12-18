@@ -85,10 +85,10 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
 
         // 顶部标题区
         LinearLayout header = Ui.card(this);
-        TextView title = Ui.title(this, "初始化 Ubuntu 容器");
+        TextView title = Ui.title(this, "初始化容器环境");
         header.addView(title);
         TextView hint = Ui.hint(this,
-                "首次启动需要联网下载约 400MB（Ubuntu + 编译工具链 + Node.js + DeepSeek Harness），请保持网络畅通。");
+                "首次部署将拉取 Ubuntu 22.04 rootfs、编译工具链、Node.js 24 及 DeepSeek Harness（约 400 MB）。");
         LinearLayout.LayoutParams hlp = Ui.matchWrap();
         hlp.topMargin = Ui.dp(this, 8);
         header.addView(hint, hlp);
@@ -159,12 +159,45 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
         installer = new BootstrapInstaller(this, new WeakListener(this));
         worker = new Thread(() -> {
             try {
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    RootDetector.RootEnv env = RootDetector.detectFresh();
+                    if (env.backend == RootDetector.Backend.PROOT && ShizukuBridge.needsPermission()) {
+                        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                        Runnable cb = latch::countDown;
+                        ShizukuBridge.addPermissionCallback(cb);
+                        handler.post(() -> {
+                            if (!isFinishing() && !isDestroyed()) {
+                                stageText.setText("正在请求 Shizuku 授权…");
+                            }
+                        });
+                        ShizukuBridge.requestPermission(2003);
+                        try {
+                            latch.await(60L, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        } finally {
+                            ShizukuBridge.removePermissionCallback(cb);
+                        }
+                        env = RootDetector.detectFresh();
+                    }
+                    if (env.backend == RootDetector.Backend.PROOT) {
+                        String msg = "Android 10+ 且 targetSdk=36 下需要授予 Root（chroot）或启动并授权 Shizuku（proot）";
+                        installer_fail(msg);
+                        return;
+                    }
+                }
                 installer.run();
             } finally {
                 installRunning = false;
             }
         }, "dsh-bootstrap");
         worker.start();
+    }
+
+    private void installer_fail(String msg) {
+        onLog("[ERROR] " + msg);
+        onDone(false, msg);
     }
 
     @Override
@@ -189,7 +222,7 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
             logBuffer.append(line).append('\n');
             if (logBuffer.length() > MAX_LOG_CHARS) {
                 logBuffer.delete(0, logBuffer.length() - KEEP_LOG_CHARS);
-                logBuffer.insert(0, "…（早期日志已省略，完整内容见 install.log）\n");
+                logBuffer.insert(0, "[log truncated; full output in install.log]\n");
             }
             shouldSchedule = !logFlushPending;
             logFlushPending = true;
@@ -213,11 +246,11 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
             if (isFinishing() || isDestroyed()) return;
             done = true;
             if (success) {
-                stageText.setText("安装完成 ✓");
+                stageText.setText("初始化完成");
                 stageText.setTextColor(Ui.PRIMARY);
-                actionBtn.setText("开始使用");
+                actionBtn.setText("进入应用");
             } else {
-                stageText.setText("安装失败：" + error);
+                stageText.setText("初始化失败：" + error);
                 stageText.setTextColor(0xFFE54545);
                 actionBtn.setText("重试");
                 actionBtn.setOnClickListener(v -> {
