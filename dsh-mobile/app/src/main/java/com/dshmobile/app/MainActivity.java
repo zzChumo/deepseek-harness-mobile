@@ -21,10 +21,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.URL;
-
 /** 主界面：标准 Material 3 启动屏（Material You 动态取色），等待服务就绪后自动跳转 SettingsActivity。 */
 public class MainActivity extends AppCompatActivity {
 
@@ -288,67 +284,68 @@ public class MainActivity extends AppCompatActivity {
             splashStatus.setText("未检测到 Root 或已授权的 Shizuku，当前无法以非 Root proot 启动");
             return;
         }
+        final long beforeGen = HarnessService.currentGeneration();
         splashStatus.setText("正在启动容器服务（" + env.shortLabel() + "）…");
         HarnessService.startService(MainActivity.this);
-        waitForServerAndLoad(env);
+        waitForServerAndLoad(env, beforeGen);
     }
 
-    /** 后台轮询服务（真实 HTTP 请求），就绪后自动跳转设置页。 */
-    private void waitForServerAndLoad(final RootDetector.RootEnv env) {
+    /** 后台等待受管服务进入就绪状态（同时校验真实 HTTP 可达），就绪后自动跳转设置页。 */
+    private void waitForServerAndLoad(final RootDetector.RootEnv env, final long beforeGen) {
         stopPolling = false;
         final String mode = env.shortLabel();
         pollThread = new Thread(() -> {
             long deadline = System.currentTimeMillis() + 120_000;
             boolean up = false;
+            String failureMessage = null;
             while (!stopPolling && System.currentTimeMillis() < deadline) {
-                if (httpReady(port)) {
+                HarnessService.Status st = HarnessService.getStatus();
+                int probePort = st.port > 0 ? st.port : port;
+                if (st.state == HarnessService.State.RUNNING
+                        && st.managed
+                        && HarnessService.isHttpReady(probePort)) {
                     up = true;
                     break;
                 }
+                if (st.generation > beforeGen
+                        && (st.state == HarnessService.State.FAILED
+                        || st.state == HarnessService.State.STOPPED)) {
+                    failureMessage = st.detail.isEmpty()
+                            ? "服务启动失败（" + mode + "），请查看运行日志。"
+                            : st.detail;
+                    break;
+                }
                 final long left = (deadline - System.currentTimeMillis()) / 1000;
+                final String stepText = !st.detail.isEmpty()
+                        && (st.state == HarnessService.State.STARTING || st.state == HarnessService.State.STOPPING)
+                        ? st.detail + "（" + left + "s）"
+                        : "正在启动容器服务（" + mode + "，" + left + "s）…";
                 handler.post(() -> {
                     if (!isFinishing() && !isDestroyed()) {
-                        splashStatus.setText(HarnessService.isRunning()
-                                ? "等待 HTTP 服务就绪（" + mode + "，" + left + "s）…"
-                                : "正在启动容器服务（" + mode + "，" + left + "s）…");
+                        splashStatus.setText(stepText);
                     }
                 });
                 try {
-                    Thread.sleep(1000);
+                    Thread.sleep(500);
                 } catch (InterruptedException e) {
                     return;
                 }
             }
             final boolean ok = up;
+            final String err = failureMessage;
             handler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (ok) {
                     startActivity(new Intent(MainActivity.this, SettingsActivity.class));
                     finish();
+                } else if (err != null) {
+                    splashStatus.setText(err);
                 } else {
                     splashStatus.setText("服务启动超时（" + mode + "）。请查看运行日志或重新初始化容器。");
                 }
             });
         }, "dsh-port-poll");
         pollThread.start();
-    }
-
-    /** TCP 能连上不代表 HTTP 服务就绪（proot/服务预热期会占了端口但不响应），
-     *  必须拿到真实 HTTP 响应才算就绪。 */
-    private static boolean httpReady(int port) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/").openConnection();
-            conn.setConnectTimeout(800);
-            conn.setReadTimeout(1500);
-            conn.setInstanceFollowRedirects(false);
-            conn.getResponseCode();
-            return true; // 任何 HTTP 响应（含 404/302/401）都说明服务已在应答
-        } catch (IOException e) {
-            return false;
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
     }
 
     @Override

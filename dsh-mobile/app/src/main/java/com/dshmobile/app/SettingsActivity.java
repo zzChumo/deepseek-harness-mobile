@@ -40,6 +40,9 @@ public class SettingsActivity extends AppCompatActivity {
 
     private Prefs prefs;
     private LinearLayout list;
+    private TextView statusValueView;
+    private MaterialButton toggleBtn;
+    private MaterialButton restartBtn;
     private int colorPrimary;
     private int colorSurface;
     private int colorSurfaceContainerHighest;
@@ -62,6 +65,11 @@ public class SettingsActivity extends AppCompatActivity {
         }, "dsh-shizuku-refresh").start();
     };
 
+    private final Runnable serviceStateListener = () -> {
+        if (isFinishing() || isDestroyed()) return;
+        updateServiceStatusUi();
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         DynamicColors.applyToActivityIfAvailable(this);
@@ -71,6 +79,7 @@ public class SettingsActivity extends AppCompatActivity {
         resolveColors();
         buildUi();
         ShizukuBridge.addPermissionCallback(shizukuPermCallback);
+        HarnessService.addStateListener(serviceStateListener);
     }
 
     private void resolveColors() {
@@ -99,11 +108,13 @@ public class SettingsActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         if (list != null) refresh();
+        HarnessService.refreshStatusAsync(this);
     }
 
     @Override
     protected void onDestroy() {
         ShizukuBridge.removePermissionCallback(shizukuPermCallback);
+        HarnessService.removeStateListener(serviceStateListener);
         if (list != null) list.removeCallbacks(null);
         super.onDestroy();
     }
@@ -167,7 +178,15 @@ public class SettingsActivity extends AppCompatActivity {
                     toast("配置已保存，重启服务后生效");
                 }));
         svcCard.addView(makeDivider());
-        addRow(svcCard, "运行状态", HarnessService.isRunning() ? "运行中" : "已停止", null);
+        statusValueView = addRow(svcCard, "运行状态", "", v -> {
+            toast("正在检测服务状态…");
+            HarnessService.refreshStatusAsync(this, () -> {
+                if (isFinishing() || isDestroyed()) return;
+                updateServiceStatusUi();
+                HarnessService.Status st = HarnessService.getStatus();
+                toast("当前状态：" + (st.detail.isEmpty() ? "已停止" : st.detail));
+            });
+        });
         svcCard.addView(makeDivider());
         RootDetector.RootEnv rootEnv = RootDetector.getCached();
         if (rootEnv == null) {
@@ -200,40 +219,29 @@ public class SettingsActivity extends AppCompatActivity {
 
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        MaterialButton toggle = new MaterialButton(this);
-        toggle.setText(HarnessService.isRunning() ? "停止服务" : "启动服务");
-        toggle.setOnClickListener(v -> {
-            if (HarnessService.isRunning()) {
+        toggleBtn = new MaterialButton(this);
+        toggleBtn.setOnClickListener(v -> {
+            HarnessService.State st = HarnessService.getStatus().state;
+            if (st == HarnessService.State.RUNNING || st == HarnessService.State.STARTING) {
                 HarnessService.stopService(this);
-            } else {
+            } else if (st == HarnessService.State.STOPPED || st == HarnessService.State.FAILED) {
                 HarnessService.startService(this);
             }
-            list.postDelayed(() -> {
-                if (!isFinishing() && !isDestroyed()) refresh();
-            }, 800);
         });
         LinearLayout.LayoutParams tbp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        btnRow.addView(toggle, tbp);
-        MaterialButton restart = new MaterialButton(this);
-        restart.setText("重启服务");
-        restart.setOnClickListener(v -> {
-            HarnessService.stopService(this);
-            // 停止在独立线程执行（强杀兜底最长 ~3s），等旧容器确实死掉再启动，
-            // 否则启动时 isRunning() 仍为 true，runLoop 不会被拉起，服务假死
-            list.postDelayed(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                HarnessService.startService(this);
-                refresh();
-            }, 4000);
-        });
+        btnRow.addView(toggleBtn, tbp);
+        restartBtn = new MaterialButton(this);
+        restartBtn.setText("重启服务");
+        restartBtn.setOnClickListener(v -> HarnessService.restartService(this));
         LinearLayout.LayoutParams rbp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         rbp.leftMargin = Ui.dp(this, 12);
-        btnRow.addView(restart, rbp);
+        btnRow.addView(restartBtn, rbp);
         LinearLayout.LayoutParams brlp = Ui.matchWrap();
         brlp.topMargin = Ui.dp(this, 12);
         list.addView(btnRow, brlp);
+        updateServiceStatusUi();
 
         // ---- SSH 服务 ----
         addHeader("SSH 服务");
@@ -526,7 +534,47 @@ public class SettingsActivity extends AppCompatActivity {
         return div;
     }
 
-    private void addRow(LinearLayout parent, String title, String subtitle, View.OnClickListener click) {
+    private void updateServiceStatusUi() {
+        if (statusValueView == null || toggleBtn == null || restartBtn == null) return;
+        HarnessService.Status st = HarnessService.getStatus();
+        String text = st.detail.isEmpty() ? "已停止" : st.detail;
+        statusValueView.setText(text);
+        switch (st.state) {
+            case RUNNING:
+                statusValueView.setTextColor(colorPrimary);
+                toggleBtn.setText("停止服务");
+                toggleBtn.setEnabled(true);
+                restartBtn.setEnabled(true);
+                break;
+            case STARTING:
+                statusValueView.setTextColor(colorOnSurfaceVariant);
+                toggleBtn.setText("停止服务");
+                toggleBtn.setEnabled(true);
+                restartBtn.setEnabled(true);
+                break;
+            case STOPPING:
+                statusValueView.setTextColor(colorOnSurfaceVariant);
+                toggleBtn.setText("正在停止…");
+                toggleBtn.setEnabled(false);
+                restartBtn.setEnabled(false);
+                break;
+            case FAILED:
+                statusValueView.setTextColor(colorError);
+                toggleBtn.setText("启动服务");
+                toggleBtn.setEnabled(true);
+                restartBtn.setEnabled(true);
+                break;
+            case STOPPED:
+            default:
+                statusValueView.setTextColor(colorOnSurfaceVariant);
+                toggleBtn.setText("启动服务");
+                toggleBtn.setEnabled(true);
+                restartBtn.setEnabled(true);
+                break;
+        }
+    }
+
+    private TextView addRow(LinearLayout parent, String title, String subtitle, View.OnClickListener click) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
         row.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
@@ -535,14 +583,15 @@ public class SettingsActivity extends AppCompatActivity {
         t.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
         t.setTextColor(colorOnSurface);
         row.addView(t);
+        TextView subView = null;
         if (subtitle != null) {
-            TextView s = new TextView(this);
-            s.setText(subtitle);
-            s.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
-            s.setTextColor(colorOnSurfaceVariant);
+            subView = new TextView(this);
+            subView.setText(subtitle);
+            subView.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
+            subView.setTextColor(colorOnSurfaceVariant);
             LinearLayout.LayoutParams slp = Ui.matchWrap();
             slp.topMargin = Ui.dp(this, 2);
-            row.addView(s, slp);
+            row.addView(subView, slp);
         }
         if (click != null) {
             row.setClickable(true);
@@ -551,6 +600,7 @@ public class SettingsActivity extends AppCompatActivity {
             row.setOnClickListener(click);
         }
         parent.addView(row, Ui.matchWrap());
+        return subView;
     }
 
     private MaterialButton filledButton(String text) {

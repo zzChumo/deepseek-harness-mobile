@@ -61,6 +61,7 @@
         <activity
             android:name=".TerminalActivity"
             android:exported="false"
+            android:theme="@style/Theme.Harness.M3.Dark"
             android:windowSoftInputMode="adjustResize" />
 
         <service

@@ -437,55 +437,96 @@ public final class ChrootRunner {
      * 防止重启后 PID 复用误杀无关宿主进程。纯 POSIX sh 实现，不依赖 awk。
      */
     public static void killByPidFile(Context ctx, RootDetector.RootEnv env, File pidFile) {
-        if (env == null || !env.isChroot() || pidFile == null || !pidFile.isFile()) return;
-        String pf = shQuote(pidFile.getAbsolutePath());
+        killByPidFile(ctx, env, pidFile, null);
+    }
+
+    /**
+     * 按 pidfile 终止 chroot 内进程树；当 {@code pidTag} 为 {@code "dsh-web"} 且存在脱离
+     * pidfile 的孤儿 {@code dsh web} 进程（如 App 被杀或强退后托管至 PID 1）时，
+     * 追加按本容器 rootfs + cmdline 精确回收，在单次 su 往返内完成。
+     */
+    public static void killByPidFile(Context ctx, RootDetector.RootEnv env,
+                                     File pidFile, String pidTag) {
+        if (env == null || !env.isChroot()) return;
+        boolean matchWebOrphan = "dsh-web".equals(pidTag);
+        boolean hasPidFile = pidFile != null && pidFile.isFile();
+        if (!hasPidFile && !matchWebOrphan) return;
         String rootPath = shQuote(ProotRunner.rootfsDir(ctx).getAbsolutePath());
-        String script = "if [ -f " + pf + " ]; then\n"
-                + "  PID=$(cat " + pf + " 2>/dev/null)\n"
-                + "  rm -f " + pf + " 2>/dev/null || true\n"
-                + "  R=" + rootPath + "\n"
-                + "  if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null; then\n"
-                + "    PROOT=$(readlink \"/proc/$PID/root\" 2>/dev/null || true)\n"
-                + "    [ \"$PROOT\" = \"$R\" ] || exit 0\n"
-                + "    collect_tree() {\n"
-                + "      QUEUE=\"$1\"\n"
-                + "      FOUND=\"\"\n"
-                + "      while [ -n \"$QUEUE\" ]; do\n"
-                + "        NEXT=\"\"\n"
-                + "        for d in /proc/[0-9]*; do\n"
-                + "          [ -r \"$d/status\" ] || continue\n"
-                + "          [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n"
-                + "          CPID=\"${d#/proc/}\"\n"
-                + "          case \" $1 $FOUND \" in *\" $CPID \"*) continue ;; esac\n"
-                + "          while IFS=: read -r k v; do\n"
-                + "            if [ \"$k\" = \"PPid\" ]; then\n"
-                + "              v=${v#\"${v%%[! 	]*}\"}\n"
-                + "              case \" $QUEUE \" in\n"
-                + "                *\" $v \"*)\n"
-                + "                  FOUND=\"$FOUND $CPID\"\n"
-                + "                  NEXT=\"$NEXT $CPID\"\n"
-                + "                  ;;\n"
-                + "              esac\n"
-                + "              break\n"
-                + "            fi\n"
-                + "          done < \"$d/status\"\n"
-                + "        done\n"
-                + "        QUEUE=\"$NEXT\"\n"
-                + "      done\n"
-                + "      echo \"$FOUND\"\n"
-                + "    }\n"
-                + "    ALL=\"$PID $(collect_tree \"$PID\")\"\n"
-                + "    for p in $ALL; do kill -TERM \"$p\" 2>/dev/null || true; done\n"
-                + "    i=0\n"
-                + "    while [ $i -lt 10 ] && kill -0 \"$PID\" 2>/dev/null; do\n"
-                + "      sleep 0.2 2>/dev/null || sleep 1\n"
-                + "      i=$((i+1))\n"
-                + "    done\n"
-                + "    ALL=\"$PID $(collect_tree \"$PID\")\"\n"
-                + "    for p in $ALL; do kill -KILL \"$p\" 2>/dev/null || true; done\n"
-                + "  fi\n"
-                + "fi\n";
-        runRootShell(env, script, 5000L);
+        StringBuilder script = new StringBuilder();
+        script.append("R=").append(rootPath).append("\n")
+                .append("collect_tree() {\n")
+                .append("  QUEUE=\"$1\"\n")
+                .append("  FOUND=\"\"\n")
+                .append("  while [ -n \"$QUEUE\" ]; do\n")
+                .append("    NEXT=\"\"\n")
+                .append("    for d in /proc/[0-9]*; do\n")
+                .append("      [ -r \"$d/status\" ] || continue\n")
+                .append("      [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n")
+                .append("      CPID=\"${d#/proc/}\"\n")
+                .append("      case \" $1 $FOUND \" in *\" $CPID \"*) continue ;; esac\n")
+                .append("      while IFS=: read -r k v; do\n")
+                .append("        if [ \"$k\" = \"PPid\" ]; then\n")
+                .append("          v=${v#\"${v%%[! \t]*}\"}\n")
+                .append("          case \" $QUEUE \" in\n")
+                .append("            *\" $v \"*)\n")
+                .append("              FOUND=\"$FOUND $CPID\"\n")
+                .append("              NEXT=\"$NEXT $CPID\"\n")
+                .append("              ;;\n")
+                .append("          esac\n")
+                .append("          break\n")
+                .append("        fi\n")
+                .append("      done < \"$d/status\"\n")
+                .append("    done\n")
+                .append("    QUEUE=\"$NEXT\"\n")
+                .append("  done\n")
+                .append("  echo \"$FOUND\"\n")
+                .append("}\n")
+                .append("kill_roots() {\n")
+                .append("  ROOTS=\"$1\"\n")
+                .append("  [ -n \"$ROOTS\" ] || return 0\n")
+                .append("  ALL=\"$ROOTS $(collect_tree \"$ROOTS\")\"\n")
+                .append("  for p in $ALL; do kill -TERM \"$p\" 2>/dev/null || true; done\n")
+                .append("  i=0\n")
+                .append("  while [ $i -lt 10 ]; do\n")
+                .append("    ALIVE=0\n")
+                .append("    for p in $ROOTS; do\n")
+                .append("      if kill -0 \"$p\" 2>/dev/null; then ALIVE=1; break; fi\n")
+                .append("    done\n")
+                .append("    [ $ALIVE -eq 0 ] && break\n")
+                .append("    sleep 0.2 2>/dev/null || sleep 1\n")
+                .append("    i=$((i+1))\n")
+                .append("  done\n")
+                .append("  ALL=\"$ROOTS $(collect_tree \"$ROOTS\")\"\n")
+                .append("  for p in $ALL; do kill -KILL \"$p\" 2>/dev/null || true; done\n")
+                .append("}\n")
+                .append("TARGETS=\"\"\n");
+        if (hasPidFile) {
+            String pf = shQuote(pidFile.getAbsolutePath());
+            script.append("if [ -f ").append(pf).append(" ]; then\n")
+                    .append("  PID=$(cat ").append(pf).append(" 2>/dev/null)\n")
+                    .append("  rm -f ").append(pf).append(" 2>/dev/null || true\n")
+                    .append("  if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null; then\n")
+                    .append("    PROOT=$(readlink \"/proc/$PID/root\" 2>/dev/null || true)\n")
+                    .append("    if [ \"$PROOT\" = \"$R\" ]; then TARGETS=\"$PID\"; fi\n")
+                    .append("  fi\n")
+                    .append("fi\n");
+        }
+        if (matchWebOrphan) {
+            script.append("for d in /proc/[0-9]*; do\n")
+                    .append("  [ -r \"$d/cmdline\" ] || continue\n")
+                    .append("  [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n")
+                    .append("  CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n")
+                    .append("  case \"$CMD\" in\n")
+                    .append("    *\"dsh web --host 127.0.0.1\"*)\n")
+                    .append("      CPID=\"${d#/proc/}\"\n")
+                    .append("      case \" $TARGETS \" in *\" $CPID \"*) ;; *) TARGETS=\"$TARGETS $CPID\" ;; esac\n")
+                    .append("      ;;\n")
+                    .append("  esac\n")
+                    .append("done\n");
+        }
+        script.append("TARGETS=${TARGETS# }\n")
+                .append("kill_roots \"$TARGETS\"\n");
+        runRootShell(env, script.toString(), 5000L);
     }
 
     /** 清理 chroot 内残留的 root 属主 apt-get / dpkg 进程（按 /proc/&lt;pid&gt;/root 匹配本容器）。 */

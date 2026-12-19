@@ -250,7 +250,7 @@ public final class ProotRunner {
         RootDetector.RootEnv env = RootDetector.get();
         if (pidTag != null && !pidTag.isEmpty()) {
             if (env.isChroot()) {
-                ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag));
+                ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag), pidTag);
             } else if (env.isShizukuProot()) {
                 ShizukuBridge.killByTag(pidTag);
             }
@@ -273,7 +273,7 @@ public final class ProotRunner {
         RootDetector.RootEnv env = RootDetector.get();
         if (pidTag == null || pidTag.isEmpty()) return;
         if (env.isChroot()) {
-            ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag));
+            ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag), pidTag);
         } else if (env.isShizukuProot()) {
             ShizukuBridge.killByTag(pidTag);
         }

@@ -25,4 +25,14 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="harnessTonalButtonStyle">@style/Widget.Material3.Button.TonalButton</item>
     </style>
+
+    <!-- 终端页专用深色 Material 3 主题（Android 12+ 由 DynamicColors 自动注入深色调 Material You 动态调色盘） -->
+    <style name="Theme.Harness.M3.Dark" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/ds_primary</item>
+        <item name="colorOnPrimary">@android:color/white</item>
+        <item name="android:statusBarColor">?attr/colorSurface</item>
+        <item name="android:navigationBarColor">?attr/colorSurfaceContainer</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="harnessTonalButtonStyle">@style/Widget.Material3.Button.TonalButton</item>
+    </style>
 </resources>
