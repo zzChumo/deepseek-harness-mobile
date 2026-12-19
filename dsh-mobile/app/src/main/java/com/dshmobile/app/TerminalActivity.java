@@ -1,14 +1,12 @@
 package com.dshmobile.app;
 
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.appcompat.widget.Toolbar;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
-import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.color.DynamicColors;
@@ -18,6 +16,7 @@ import com.google.android.material.textfield.TextInputEditText;
 
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -26,6 +25,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -107,33 +107,48 @@ public class TerminalActivity extends AppCompatActivity {
         root.setBackgroundColor(colorSurface);
 
         // 顶栏：标题 + 清屏/重启
-        MaterialToolbar toolbar = new MaterialToolbar(this);
-        toolbar.setTitle("容器终端");
-        toolbar.setTitleTextColor(colorOnSurface);
-        toolbar.setBackgroundColor(colorSurface);
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBaselineAligned(false);
+        topBar.setBackgroundColor(colorSurface);
+        topBar.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), 0);
 
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-        actions.addView(tonalAction("清屏", v -> {
+        TextView title = new TextView(this);
+        title.setText("容器终端");
+        title.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleLarge);
+        title.setTextColor(colorOnSurface);
+        title.setIncludeFontPadding(false);
+        if (Build.VERSION.SDK_INT >= 28) {
+            title.setFallbackLineSpacing(false);
+        }
+        title.setSingleLine(true);
+        title.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        tlp.gravity = Gravity.CENTER_VERTICAL;
+        topBar.addView(title, tlp);
+
+        final int topBtnHeight = Ui.dp(this, 36);
+        MaterialButton clearBtn = tonalAction("清屏", topBtnHeight, v -> {
             synchronized (lock) {
                 buffer.setLength(0);
             }
             output.setText("");
-        }));
-        MaterialButton restartBtn = tonalAction("重启", v -> startShell());
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = Ui.dp(this, 8);
-        actions.addView(restartBtn, rlp);
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, topBtnHeight);
+        clp.gravity = Gravity.CENTER_VERTICAL;
+        topBar.addView(clearBtn, clp);
 
-        Toolbar.LayoutParams alp = new Toolbar.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.END | Gravity.CENTER_VERTICAL);
-        alp.rightMargin = Ui.dp(this, 12);
-        toolbar.addView(actions, alp);
-        root.addView(toolbar, Ui.matchWrap());
+        MaterialButton restartBtn = tonalAction("重启", topBtnHeight, v -> startShell());
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, topBtnHeight);
+        rlp.gravity = Gravity.CENTER_VERTICAL;
+        rlp.leftMargin = Ui.dp(this, 8);
+        topBar.addView(restartBtn, rlp);
+        root.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)));
 
         MaterialDivider topDiv = new MaterialDivider(this);
         topDiv.setDividerColor(colorOutlineVariant);
@@ -161,14 +176,17 @@ public class TerminalActivity extends AppCompatActivity {
         final LinearLayout inputBar = new LinearLayout(this);
         inputBar.setOrientation(LinearLayout.HORIZONTAL);
         inputBar.setGravity(Gravity.CENTER_VERTICAL);
+        inputBar.setBaselineAligned(false);
         inputBar.setBackgroundColor(colorSurfaceContainer);
         final int barPadH = Ui.dp(this, 12);
         final int barPadV = Ui.dp(this, 8);
+        final int barItemHeight = Ui.dp(this, 44);
+        final int barPillRadius = Ui.dp(this, 22);
         inputBar.setPadding(barPadH, barPadV, barPadH, barPadV);
 
         MaterialCardView inputBox = new MaterialCardView(
                 this, null, com.google.android.material.R.attr.materialCardViewFilledStyle);
-        inputBox.setRadius(Ui.dp(this, 20));
+        inputBox.setRadius(barPillRadius);
         inputBox.setCardElevation(0f);
         inputBox.setStrokeWidth(0);
         inputBox.setCardBackgroundColor(colorSurfaceContainerHigh);
@@ -176,15 +194,22 @@ public class TerminalActivity extends AppCompatActivity {
         LinearLayout inputInner = new LinearLayout(this);
         inputInner.setOrientation(LinearLayout.HORIZONTAL);
         inputInner.setGravity(Gravity.CENTER_VERTICAL);
-        inputInner.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
+        inputInner.setBaselineAligned(true);
+        inputInner.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
 
         TextView prompt = new TextView(this);
         prompt.setText("$");
         prompt.setTextColor(colorPrimary);
         prompt.setTextSize(13);
         prompt.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        prompt.setIncludeFontPadding(false);
+        if (Build.VERSION.SDK_INT >= 28) {
+            prompt.setFallbackLineSpacing(false);
+        }
+        prompt.setGravity(Gravity.CENTER_VERTICAL);
         prompt.setPadding(0, 0, Ui.dp(this, 6), 0);
-        inputInner.addView(prompt);
+        inputInner.addView(prompt, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         input = new TextInputEditText(this);
         input.setTextColor(colorOnSurface);
@@ -192,11 +217,17 @@ public class TerminalActivity extends AppCompatActivity {
         input.setHint("输入 Shell 命令");
         input.setTextSize(13);
         input.setTypeface(Typeface.MONOSPACE);
+        input.setIncludeFontPadding(false);
+        if (Build.VERSION.SDK_INT >= 28) {
+            input.setFallbackLineSpacing(false);
+        }
         input.setSingleLine(true);
         input.setImeOptions(EditorInfo.IME_ACTION_SEND);
         input.setBackground(null);
-        input.setMinimumHeight(Ui.dp(this, 36));
-        input.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+        input.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        input.setMinimumHeight(0);
+        input.setMinHeight(0);
+        input.setPadding(0, 0, 0, 0);
         input.setOnEditorActionListener((v, actionId, ev) -> {
             send();
             return true;
@@ -204,22 +235,38 @@ public class TerminalActivity extends AppCompatActivity {
         inputInner.addView(input, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         inputBox.addView(inputInner, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        inputBar.addView(inputBox, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        inputBox.setOnClickListener(v -> {
+            input.requestFocus();
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm != null) {
+                imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+        LinearLayout.LayoutParams iblp = new LinearLayout.LayoutParams(0, barItemHeight, 1);
+        iblp.gravity = Gravity.CENTER_VERTICAL;
+        inputBar.addView(inputBox, iblp);
 
         MaterialButton sendBtn = new MaterialButton(this);
         sendBtn.setText("执行");
+        sendBtn.setTextSize(14);
+        sendBtn.setIncludeFontPadding(false);
+        if (Build.VERSION.SDK_INT >= 28) {
+            sendBtn.setFallbackLineSpacing(false);
+        }
+        sendBtn.setGravity(Gravity.CENTER);
         sendBtn.setInsetTop(0);
         sendBtn.setInsetBottom(0);
-        sendBtn.setMinimumHeight(Ui.dp(this, 40));
-        sendBtn.setMinHeight(Ui.dp(this, 40));
+        sendBtn.setMinimumHeight(0);
+        sendBtn.setMinHeight(0);
         sendBtn.setMinWidth(0);
         sendBtn.setMinimumWidth(0);
-        sendBtn.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), 0);
+        sendBtn.setPadding(Ui.dp(this, 18), 0, Ui.dp(this, 18), 0);
+        sendBtn.setCornerRadius(barPillRadius);
         sendBtn.setOnClickListener(v -> send());
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.WRAP_CONTENT, barItemHeight);
+        slp.gravity = Gravity.CENTER_VERTICAL;
         slp.leftMargin = Ui.dp(this, 8);
         inputBar.addView(sendBtn, slp);
         root.addView(inputBar, Ui.matchWrap());
@@ -237,17 +284,23 @@ public class TerminalActivity extends AppCompatActivity {
         ViewCompat.requestApplyInsets(root);
     }
 
-    private MaterialButton tonalAction(String text, View.OnClickListener click) {
+    private MaterialButton tonalAction(String text, int heightPx, View.OnClickListener click) {
         MaterialButton btn = new MaterialButton(this, null, R.attr.harnessTonalButtonStyle);
         btn.setText(text);
         btn.setTextSize(13);
+        btn.setIncludeFontPadding(false);
+        if (Build.VERSION.SDK_INT >= 28) {
+            btn.setFallbackLineSpacing(false);
+        }
+        btn.setGravity(Gravity.CENTER);
         btn.setInsetTop(0);
         btn.setInsetBottom(0);
-        btn.setMinimumHeight(Ui.dp(this, 34));
-        btn.setMinHeight(Ui.dp(this, 34));
+        btn.setMinimumHeight(0);
+        btn.setMinHeight(0);
         btn.setMinimumWidth(0);
         btn.setMinWidth(0);
-        btn.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
+        btn.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+        btn.setCornerRadius(heightPx / 2);
         btn.setOnClickListener(click);
         return btn;
     }
