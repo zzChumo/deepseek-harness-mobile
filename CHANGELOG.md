@@ -3,6 +3,17 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [1.0.46-Beta] - 2026-12-19
+
+### Bug Fixes
+
+- **mobile**: Stabilize status detection and theme terminal with dark Material You ([`e54ec701`](https://github.com/zzChumo/deepseek-harness-mobile/commit/e54ec7011c6525a9343ee5e81288998f8e183299))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.46-Beta (10462) ([`ce7a9604`](https://github.com/zzChumo/deepseek-harness-mobile/commit/ce7a9604fd4e850b7852c8c071957f8d4d11897e))
+- Ignore AGENTS.md, CLAUDE.md, and packaging keyrings ([`c4287690`](https://github.com/zzChumo/deepseek-harness-mobile/commit/c4287690e715cf67f2c176bd9eee03cc244a16eb))
+
 ## [1.0.46-Alpha] - 2026-12-18
 
 ### Features
