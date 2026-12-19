@@ -19,7 +19,7 @@ bin/
 *.tmp
 __pycache__/
 
-# 敏感文件与密钥配置（保留仓库自带调试用 dsh-mobile.keystore）
+# 敏感文件与密钥配置
 local.properties
 keystore.properties
 signing.properties
@@ -27,15 +27,27 @@ secrets.properties
 .env
 .env.*
 *.keystore
-!dsh-mobile.keystore
 *.jks
+*.bks
 *.p12
 *.pfx
+*.p8
 *.pem
 *.key
+*.crt
+*.cer
+*.der
+*.p7b
+*.mobileprovision
+*.provisionprofile
+*.keychain
+*.keychain-db
 *.gpg
 *.asc
+*.kbx
 *.kdbx
+*.ppk
+*.ovpn
 .credentials
 .credentials.yaml
 
