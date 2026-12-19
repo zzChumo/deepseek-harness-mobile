@@ -3,6 +3,16 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [1.0.46-Release] - 2026-12-19
+
+### Bug Fixes
+
+- **mobile**: Align terminal header, input prompt, and send button ([`a10562f2`](https://github.com/zzChumo/deepseek-harness-mobile/commit/a10562f2aa1994b3fd7767cd4200f06bf812dea8))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.46-Release (10463) ([`23c5b887`](https://github.com/zzChumo/deepseek-harness-mobile/commit/23c5b88704beb1255238e7e98e06e64494eb0734))
+
 ## [1.0.46-Beta] - 2026-12-19
 
 ### Bug Fixes
