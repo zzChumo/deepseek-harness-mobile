@@ -287,6 +287,14 @@ public final class ProotRunner {
         }
     }
 
+    /** chroot 模式下利用 KernelSU / root 特权提升宿主服务与容器关键进程存活优先级。 */
+    public static void boostChrootServicePriority(Context ctx) {
+        RootDetector.RootEnv env = RootDetector.get();
+        if (env.isChroot()) {
+            ChrootRunner.boostServiceProcessTree(ctx, env, android.os.Process.myPid());
+        }
+    }
+
     /** chroot 模式下确保 rootfs 关键目录与 /home/dsh setgid 权限就绪（proot 下无操作）。 */
     public static void ensureChrootWorkspacePerms(Context ctx) {
         RootDetector.RootEnv env = RootDetector.get();
@@ -481,13 +489,14 @@ public final class ProotRunner {
                 + "chown root:root /etc/ssh/ssh_host_* 2>/dev/null || true; "
                 + "chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true; "
                 + userSync
-                + "echo 'dsh:" + pw + "' | chpasswd && echo 'root:" + pw + "' | chpasswd && "
-                + "mkdir -p /etc/profile.d && "
-                + "printf '%s' " + qProfile + " > /etc/profile.d/dsh-node.sh && "
-                + "(chmod 0644 /etc/profile.d/dsh-node.sh 2>/dev/null || true) && "
+                + "(echo 'dsh:" + pw + "' | chpasswd || true); "
+                + "(echo 'root:" + pw + "' | chpasswd || true); "
+                + "mkdir -p /etc/profile.d 2>/dev/null || true; "
+                + "(printf '%s' " + qProfile + " > /etc/profile.d/dsh-node.sh"
+                + " && chmod 0644 /etc/profile.d/dsh-node.sh) 2>/dev/null || true; "
                 + "exec /usr/sbin/sshd -D -e"
                 + " -o ListenAddress=127.0.0.1:" + port
-                + " -o PermitRootLogin=yes -o PasswordAuthentication=yes");
+                + " -o PermitRootLogin=yes -o PasswordAuthentication=yes -o UsePAM=no");
         return exec(ctx, inner, logFile, "dsh-sshd");
     }
 }

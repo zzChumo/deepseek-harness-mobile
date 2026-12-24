@@ -31,6 +31,10 @@ public final class ChrootRunner {
     private static final String SCRIPT_NAME = "chroot-exec.sh";
     private static final String MIGRATE_L2S_SCRIPT_NAME = "dsh-migrate-l2s.cjs";
     private static final String L2S_MARKER_NAME = ".l2s-migrated";
+    /** 服务常驻关键进程（dsh web / sshd）保护目标 OOM 分值，避开 Android LMKD 后台查杀区间。 */
+    static final int SERVICE_OOM_SCORE_ADJ = -900;
+    /** 宿主 App 进程保护目标 OOM 分值：略低于容器主进程，降低服务进程树被连带收回概率。 */
+    static final int APP_OOM_SCORE_ADJ = -800;
 
     /**
      * 将旧版 proot --link2symlink 产生的宿主绝对路径/二跳 .l2s.* 符号链接在真 chroot 内
@@ -283,6 +287,19 @@ public final class ChrootRunner {
                     + "if [ -n \"$PID_FILE\" ]; then\n"
                     + "  mkdir -p \"$(dirname \"$PID_FILE\")\" 2>/dev/null || true\n"
                     + "  echo \"$$\" > \"$PID_FILE\" 2>/dev/null || true\n"
+                    + "  case \"$(basename \"$PID_FILE\")\" in\n"
+                    + "    dsh-web.pid|dsh-sshd.pid)\n"
+                    + "      printf '%s' '" + SERVICE_OOM_SCORE_ADJ + "' > \"/proc/$$/oom_score_adj\" 2>/dev/null || true\n"
+                    + "      renice -n -5 -p \"$$\" >/dev/null 2>&1 || true\n"
+                    + "      for cg_dir in /dev/memcg /dev/cpuctl /dev/cpuset /dev/freezer /sys/fs/cgroup/memory /sys/fs/cgroup/cpu /sys/fs/cgroup/freezer; do\n"
+                    + "        [ -w \"$cg_dir/cgroup.procs\" ] && printf '%s' \"$$\" > \"$cg_dir/cgroup.procs\" 2>/dev/null || true\n"
+                    + "        [ -w \"$cg_dir/tasks\" ] && printf '%s' \"$$\" > \"$cg_dir/tasks\" 2>/dev/null || true\n"
+                    + "      done\n"
+                    + "      for fg_dir in /dev/cpuctl/top-app /dev/cpuctl/foreground /dev/cpuset/top-app /dev/cpuset/foreground; do\n"
+                    + "        [ -w \"$fg_dir/cgroup.procs\" ] && printf '%s' \"$$\" > \"$fg_dir/cgroup.procs\" 2>/dev/null || true\n"
+                    + "      done\n"
+                    + "      ;;\n"
+                    + "  esac\n"
                     + "fi\n"
                     + "\n"
                     + "CHROOT_ENV=\"PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
@@ -441,16 +458,17 @@ public final class ChrootRunner {
     }
 
     /**
-     * 按 pidfile 终止 chroot 内进程树；当 {@code pidTag} 为 {@code "dsh-web"} 且存在脱离
-     * pidfile 的孤儿 {@code dsh web} 进程（如 App 被杀或强退后托管至 PID 1）时，
+     * 按 pidfile 终止 chroot 内进程树；当 {@code pidTag} 为 {@code "dsh-web"} 或
+     * {@code "dsh-sshd"} 且存在脱离 pidfile 的孤儿进程（如 App 被杀或强退后托管至 PID 1）时，
      * 追加按本容器 rootfs + cmdline 精确回收，在单次 su 往返内完成。
      */
     public static void killByPidFile(Context ctx, RootDetector.RootEnv env,
                                      File pidFile, String pidTag) {
         if (env == null || !env.isChroot()) return;
         boolean matchWebOrphan = "dsh-web".equals(pidTag);
+        boolean matchSshdOrphan = "dsh-sshd".equals(pidTag);
         boolean hasPidFile = pidFile != null && pidFile.isFile();
-        if (!hasPidFile && !matchWebOrphan) return;
+        if (!hasPidFile && !matchWebOrphan && !matchSshdOrphan) return;
         String rootPath = shQuote(ProotRunner.rootfsDir(ctx).getAbsolutePath());
         StringBuilder script = new StringBuilder();
         script.append("R=").append(rootPath).append("\n")
@@ -511,17 +529,26 @@ public final class ChrootRunner {
                     .append("  fi\n")
                     .append("fi\n");
         }
-        if (matchWebOrphan) {
+        if (matchWebOrphan || matchSshdOrphan) {
             script.append("for d in /proc/[0-9]*; do\n")
                     .append("  [ -r \"$d/cmdline\" ] || continue\n")
                     .append("  [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n")
                     .append("  CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n")
-                    .append("  case \"$CMD\" in\n")
-                    .append("    *\"dsh web --host 127.0.0.1\"*)\n")
-                    .append("      CPID=\"${d#/proc/}\"\n")
-                    .append("      case \" $TARGETS \" in *\" $CPID \"*) ;; *) TARGETS=\"$TARGETS $CPID\" ;; esac\n")
-                    .append("      ;;\n")
-                    .append("  esac\n")
+                    .append("  case \"$CMD\" in\n");
+            if (matchWebOrphan) {
+                script.append("    *\"dsh web --host 127.0.0.1\"*)\n")
+                        .append("      CPID=\"${d#/proc/}\"\n")
+                        .append("      case \" $TARGETS \" in *\" $CPID \"*) ;; *) TARGETS=\"$TARGETS $CPID\" ;; esac\n")
+                        .append("      ;;\n");
+            }
+            if (matchSshdOrphan) {
+                // 仅匹配 App 托管的 127.0.0.1 sshd 实例，避免误伤用户在容器内自启的其他 sshd
+                script.append("    *\"/sshd\"*\"-o ListenAddress=127.0.0.1:\"*)\n")
+                        .append("      CPID=\"${d#/proc/}\"\n")
+                        .append("      case \" $TARGETS \" in *\" $CPID \"*) ;; *) TARGETS=\"$TARGETS $CPID\" ;; esac\n")
+                        .append("      ;;\n");
+            }
+            script.append("  esac\n")
                     .append("done\n");
         }
         script.append("TARGETS=${TARGETS# }\n")
@@ -838,6 +865,68 @@ public final class ChrootRunner {
             //noinspection ResultOfMethodCallIgnored
             tmpScript.delete();
         }
+    }
+
+    /**
+     * 在 chroot 模式下使用 root 特权加固宿主与容器关键进程（dsh web / sshd）的存活优先级：
+     * <ul>
+     *   <li>将宿主 App 与受管服务进程写入高保护 {@code oom_score_adj}，脱离 LMKD 后台查杀区间；</li>
+     *   <li>尝试迁出 {@code /apps} 与受限后台 cgroup，防止退后台后被冻结或降频；</li>
+     *   <li>放宽 Android Phantom Process Killer 限制（幂等）。</li>
+     * </ul>
+     */
+    public static void boostServiceProcessTree(Context ctx, RootDetector.RootEnv env, int appPid) {
+        if (env == null || !env.isChroot()) return;
+        File webPidFile = ProotRunner.pidFile(ctx, "dsh-web");
+        File sshdPidFile = ProotRunner.pidFile(ctx, "dsh-sshd");
+        String rootPath = shQuote(ProotRunner.rootfsDir(ctx).getAbsolutePath());
+        String qWebPid = shQuote(webPidFile != null ? webPidFile.getAbsolutePath() : "");
+        String qSshdPid = shQuote(sshdPidFile != null ? sshdPidFile.getAbsolutePath() : "");
+        String script = "R=" + rootPath + "\n"
+                + "APP_PID=" + appPid + "\n"
+                + "boost_pid() {\n"
+                + "  P=\"$1\"; ADJ=\"$2\"; NICE_V=\"$3\"\n"
+                + "  [ -n \"$P\" ] && [ \"$P\" -gt 1 ] 2>/dev/null && [ -d \"/proc/$P\" ] || return 0\n"
+                + "  printf '%s' \"$ADJ\" > \"/proc/$P/oom_score_adj\" 2>/dev/null || true\n"
+                + "  [ -n \"$NICE_V\" ] && renice -n \"$NICE_V\" -p \"$P\" >/dev/null 2>&1 || true\n"
+                + "  for cg_dir in /dev/memcg /dev/cpuctl /dev/cpuset /dev/freezer /sys/fs/cgroup/memory /sys/fs/cgroup/cpu /sys/fs/cgroup/freezer; do\n"
+                + "    [ -w \"$cg_dir/cgroup.procs\" ] && printf '%s' \"$P\" > \"$cg_dir/cgroup.procs\" 2>/dev/null || true\n"
+                + "    [ -w \"$cg_dir/tasks\" ] && printf '%s' \"$P\" > \"$cg_dir/tasks\" 2>/dev/null || true\n"
+                + "  done\n"
+                + "  for fg_dir in /dev/cpuctl/top-app /dev/cpuctl/foreground /dev/cpuset/top-app /dev/cpuset/foreground; do\n"
+                + "    [ -w \"$fg_dir/cgroup.procs\" ] && printf '%s' \"$P\" > \"$fg_dir/cgroup.procs\" 2>/dev/null || true\n"
+                + "  done\n"
+                + "}\n"
+                + "boost_pid \"$APP_PID\" '" + APP_OOM_SCORE_ADJ + "' '-2'\n"
+                + "for pf in " + qWebPid + " " + qSshdPid + "; do\n"
+                + "  if [ -n \"$pf\" ] && [ -f \"$pf\" ]; then\n"
+                + "    PID=$(cat \"$pf\" 2>/dev/null)\n"
+                + "    if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null && [ \"$(readlink \"/proc/$PID/root\" 2>/dev/null || true)\" = \"$R\" ]; then\n"
+                + "      boost_pid \"$PID\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
+                + "    fi\n"
+                + "  fi\n"
+                + "done\n"
+                + "for d in /proc/[0-9]*; do\n"
+                + "  [ -r \"$d/cmdline\" ] || continue\n"
+                + "  [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n"
+                + "  CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n"
+                + "  case \"$CMD\" in\n"
+                + "    *\"dsh web --host 127.0.0.1\"*|*\"/sshd\"*\"-o ListenAddress=127.0.0.1:\"*)\n"
+                + "      boost_pid \"${d#/proc/}\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
+                + "      ;;\n"
+                + "  esac\n"
+                + "done\n"
+                + "if command -v device_config >/dev/null 2>&1; then\n"
+                + "  CUR_PH=$(device_config get activity_manager max_phantom_processes 2>/dev/null || true)\n"
+                + "  if [ \"$CUR_PH\" != \"2147483647\" ]; then\n"
+                + "    device_config set_sync_disabled_for_tests persistent >/dev/null 2>&1 || true\n"
+                + "    device_config put activity_manager max_phantom_processes 2147483647 >/dev/null 2>&1 || true\n"
+                + "  fi\n"
+                + "fi\n"
+                + "if command -v settings >/dev/null 2>&1; then\n"
+                + "  settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1 || true\n"
+                + "fi\n";
+        runRootShell(env, script, 5000L);
     }
 
     /**

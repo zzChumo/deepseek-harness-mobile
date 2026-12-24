@@ -22,6 +22,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -222,15 +223,41 @@ public class TerminalActivity extends AppCompatActivity {
             input.setFallbackLineSpacing(false);
         }
         input.setSingleLine(true);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         input.setBackground(null);
         input.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         input.setMinimumHeight(0);
         input.setMinHeight(0);
         input.setPadding(0, 0, 0, 0);
-        input.setOnEditorActionListener((v, actionId, ev) -> {
-            send();
+        input.setOnKeyListener((v, keyCode, ev) -> {
+            if (ev == null || (keyCode != KeyEvent.KEYCODE_ENTER
+                    && keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                return false;
+            }
+            if (ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) {
+                send();
+            }
             return true;
+        });
+        input.setOnEditorActionListener((v, actionId, ev) -> {
+            if (ev != null) {
+                int code = ev.getKeyCode();
+                if (code != KeyEvent.KEYCODE_ENTER && code != KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                    return false;
+                }
+                if (ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) {
+                    send();
+                }
+                return true;
+            }
+            if (actionId == EditorInfo.IME_ACTION_SEND
+                    || actionId == EditorInfo.IME_ACTION_DONE
+                    || actionId == EditorInfo.IME_ACTION_GO
+                    || actionId == EditorInfo.IME_ACTION_UNSPECIFIED) {
+                send();
+                return true;
+            }
+            return false;
         });
         inputInner.addView(input, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -357,7 +384,12 @@ public class TerminalActivity extends AppCompatActivity {
     private void send() {
         Editable text = input.getText();
         String cmd = text == null ? "" : text.toString();
-        input.setText("");
+        if (text != null) {
+            text.clear();
+        } else {
+            input.setText("");
+        }
+        retainInputFocus();
         OutputStream out = stdin;
         if (shell == null || out == null || !shell.isAlive()) {
             append("[shell] 会话未就绪，请点击「重启」\n");
@@ -396,9 +428,35 @@ public class TerminalActivity extends AppCompatActivity {
                     text = buffer.toString();
                 }
                 output.setText(text);
-                scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+                scroll.post(this::scrollOutputToBottom);
             }, 60);
         }
+    }
+
+    /** 直接按坐标滚至输出底部，避免 ScrollView.fullScroll 触发焦点搜索把光标从输入框抢到可选中的 output。 */
+    private void scrollOutputToBottom() {
+        if (scroll == null || output == null) return;
+        int scrollY = Math.max(0,
+                output.getBottom() - scroll.getHeight() + scroll.getPaddingBottom());
+        scroll.scrollTo(0, scrollY);
+    }
+
+    /** 命令发送后将焦点与光标保留在输入框内，保障连续 Shell 输入体验。 */
+    private void retainInputFocus() {
+        if (input == null || isFinishing() || isDestroyed()) return;
+        if (!input.hasFocus()) {
+            input.requestFocus();
+        }
+        Editable cur = input.getText();
+        input.setSelection(cur == null ? 0 : cur.length());
+        input.post(() -> {
+            if (isFinishing() || isDestroyed() || input == null) return;
+            if (!input.hasFocus()) {
+                input.requestFocus();
+            }
+            Editable after = input.getText();
+            input.setSelection(after == null ? 0 : after.length());
+        });
     }
 
     @Override
