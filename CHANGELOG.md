@@ -3,6 +3,21 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [1.0.47-Alpha] - 2026-12-24
+
+### Features
+
+- **mobile**: Add sshd supervisor, boost chroot process priority, and retain terminal focus ([`496a36a1`](https://github.com/zzChumo/deepseek-harness-mobile/commit/496a36a14257918c0eddaff5fee356d15728f816))
+
+### CI & Packaging
+
+- Remove unused upstream workflows ([`7f29d6cb`](https://github.com/zzChumo/deepseek-harness-mobile/commit/7f29d6cb2fddb0c9038f907baef0724963c87bf3))
+- Remove broken opencode workflow ([`430057d1`](https://github.com/zzChumo/deepseek-harness-mobile/commit/430057d169985d279a39bdf7a5c91e2982e6fc85))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.47-Alpha (10471) ([`4c532ed5`](https://github.com/zzChumo/deepseek-harness-mobile/commit/4c532ed56c0f1266888169e168bb9baba2f81100))
+
 ## [1.0.46-Release] - 2026-12-19
 
 ### Bug Fixes
