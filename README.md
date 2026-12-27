@@ -1,8 +1,20 @@
-# Harness (`dsh-mobile`) / Harness for Android
+# DSH Mobile / Harness for Android
 
 > 本仓库为 [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) 的下游移植分支，Android 端源码位于 [`dsh-mobile/`](dsh-mobile/)；上游 `packages/` 目录保留原始实现，移动端定制均收敛于 `dsh-mobile/`。  
 > This repository is a downstream fork of [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) with the Android port under [`dsh-mobile/`](dsh-mobile/). Upstream packages remain untouched; mobile changes live strictly inside `dsh-mobile/`.
 
+<a href="https://kotlinlang.org/" target="_blank"><img src="https://img.shields.io/badge/Kotlin-7f52ff.svg?logo=kotlin&logoColor=white&style=for-the-badge" alt="Kotlin"/></a>
+<a href="https://developer.android.com/" target="_blank"><img src="https://img.shields.io/badge/Android-34a853?logo=android&logoColor=white&style=for-the-badge" alt="Android"/></a>
+  
+  
+## 须知 / Cautions
+
+**该项目仅适用于来自Root用户的高后台保活需求。对于普通/非Shizuku用户，我们推荐使用[sorsama/deepseek-harness-mobile](https://github.com/sorsama/deepseek-harness-mobile)。**
+
+**This project was made for high-level background persistence requirements from root users. For regular/non-Shizuku users, we recommend [sorsama/deepseek-harness-mobile](https://github.com/sorsama/deepseek-harness-mobile).**
+  
+---
+  
 **中文**：DeepSeek Harness 的 Android 容器宿主与管理端。应用内置 Ubuntu 22.04 (aarch64) rootfs，运行 Node.js 24、`@deepseek-ai/dsh web` 与 OpenSSH 服务。启动期按 `su -M`（优先 KernelSU）/ `su` / `sudo -n` → **Shizuku**（`UserService`，运行于 `u:r:shell:s0`）→ 本地回退的优先级探测运行时：具备 root 时在独立 mount namespace 中以原生 `chroot` 运行容器；非 root 设备激活并授权 Shizuku 后，通过 Shizuku `UserService` 将容器托管至 `/data/local/tmp/dsh-mobile/bootstrap` 并运行 `proot`（在 `targetSdk = 36` 下规避 `untrusted_app` 私有目录 `exec` 限制）。原内置 WebView 已移除；服务就绪后直接进入采用标准 Material 3 Filled 样式及 Material You 动态取色的配置界面（`SettingsActivity`），默认配置国内软件源，集成容器终端、文件管理、SSH 与前台托管服务。
 
 **English**: An Android container host and manager for DeepSeek Harness. It runs Node.js 24, `@deepseek-ai/dsh web`, and OpenSSH inside an Ubuntu 22.04 (aarch64) rootfs. On startup it probes `su -M` (prioritizing KernelSU) / `su` / non-interactive `sudo` → **Shizuku** (`UserService` in `u:r:shell:s0`) → legacy fallback: with root it runs native `chroot` in an isolated mount namespace; on non-root devices with Shizuku authorized, it hosts the container under `/data/local/tmp/dsh-mobile/bootstrap` and executes `proot` via the Shizuku `UserService` (bypassing `targetSdk = 36` `untrusted_app` `exec` restrictions). The embedded WebView has been removed; once the HTTP server is ready, the app opens a Material 3 Filled configuration interface (`SettingsActivity`) with Material You dynamic colors, domestic mirror defaults, SSH access, a native shell terminal, a file manager, and foreground service hosting.
