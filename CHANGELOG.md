@@ -3,11 +3,23 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
-## [Unreleased]
+## [1.0.48-Alpha] - 2026-12-27
+
+### Features
+
+- **mobile**: Add configurable V8 heap limit, HTTP watchdog recovery, and port-release wait ([`55d66b77`](https://github.com/zzChumo/deepseek-harness-mobile/commit/55d66b77ca504b482878cfe0b27197723c507161))
 
 ### Bug Fixes
 
 - **mobile**: Prevent duplicate settings launch, trim log dialogs, and refine labels ([`554f281e`](https://github.com/zzChumo/deepseek-harness-mobile/commit/554f281efee8f936787155a35c82bac2ad082805))
+
+### Documentation
+
+- Update README notices and ignore backup files ([`b83b822a`](https://github.com/zzChumo/deepseek-harness-mobile/commit/b83b822a0b00b8a27f39b892800e138fab58d2e2))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.48-Alpha (10480) ([`703c935f`](https://github.com/zzChumo/deepseek-harness-mobile/commit/703c935f527fa7b87b50b768cc6477e38d3ccb47))
 
 ## [1.0.47-Alpha] - 2026-12-24
 
