@@ -313,9 +313,8 @@ public class FileManagerActivity extends AppCompatActivity {
             h.icon.setImageTintList(ColorStateList.valueOf(
                     isDir ? colorPrimary : colorOnSurfaceVariant));
             if (entry == null) {
-                h.name.setText("..");
-                h.meta.setText("上级目录");
-                h.meta.setVisibility(View.VISIBLE);
+                h.name.setText("上级目录");
+                h.meta.setVisibility(View.GONE);
             } else if (isDir) {
                 h.name.setText(entry.name);
                 h.meta.setVisibility(View.GONE);
