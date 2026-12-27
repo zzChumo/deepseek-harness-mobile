@@ -3,6 +3,12 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- **mobile**: Lower watchdog startup grace and note VPN startup caveat in settings ([`0562617f`](https://github.com/zzChumo/deepseek-harness-mobile/commit/0562617f55659305a9fdbea3a1c67512a43666ad))
+
 ## [1.0.48-Beta-1] - 2026-12-27
 
 ### Bug Fixes
