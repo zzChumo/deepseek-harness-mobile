@@ -3,6 +3,16 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [1.0.48-Beta] - 2026-12-27
+
+### Bug Fixes
+
+- **mobile**: Use direct loopback socket for HTTP probe and add watchdog toggle ([`86e18676`](https://github.com/zzChumo/deepseek-harness-mobile/commit/86e186767d33dba5385996cdb069a635e1f8e35d))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.48-Beta (10481) ([`1b89dcf6`](https://github.com/zzChumo/deepseek-harness-mobile/commit/1b89dcf6fc7f13f70a4bc6fb301f2edbf4b8a633))
+
 ## [1.0.48-Alpha] - 2026-12-27
 
 ### Features
