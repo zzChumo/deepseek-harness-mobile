@@ -9,6 +9,7 @@ import com.google.android.material.color.DynamicColors;
 import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.divider.MaterialDivider;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
@@ -22,6 +23,7 @@ import android.os.Environment;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -303,6 +305,14 @@ public class SettingsActivity extends AppCompatActivity {
                 });
         keepCard.addView(makeDivider());
         addRow(keepCard, "V8 老生代堆上限", v8HeapDisplay(), v -> promptV8HeapLimit());
+        keepCard.addView(makeDivider());
+        addSwitchRow(keepCard, "HTTP 探活 Watchdog",
+                "稳态期每 30 秒探测端口，连续 3 次无响应时自动重启服务",
+                prefs.isWebWatchdogEnabled(),
+                enabled -> {
+                    prefs.setWebWatchdogEnabled(enabled);
+                    toast(enabled ? "已开启 Watchdog 稳态探活" : "已关闭 Watchdog 稳态探活");
+                });
 
         // ---- 软件源 ----
         addHeader("软件源（重新初始化时生效）");
@@ -756,6 +766,53 @@ public class SettingsActivity extends AppCompatActivity {
         }
         parent.addView(row, Ui.matchWrap());
         return subView;
+    }
+
+    private interface SwitchToggleListener {
+        void onToggled(boolean checked);
+    }
+
+    private void addSwitchRow(LinearLayout parent, String title, String subtitle,
+                              boolean checked, SwitchToggleListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
+        t.setTextColor(colorOnSurface);
+        textCol.addView(t);
+        if (subtitle != null) {
+            TextView subView = new TextView(this);
+            subView.setText(subtitle);
+            subView.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
+            subView.setTextColor(colorOnSurfaceVariant);
+            LinearLayout.LayoutParams slp = Ui.matchWrap();
+            slp.topMargin = Ui.dp(this, 2);
+            textCol.addView(subView, slp);
+        }
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textLp.setMarginEnd(Ui.dp(this, 12));
+        row.addView(textCol, textLp);
+
+        MaterialSwitch sw = new MaterialSwitch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (listener != null) listener.onToggled(isChecked);
+        });
+        row.addView(sw, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setBackgroundResource(selectableBgResId);
+        row.setOnClickListener(v -> sw.toggle());
+        parent.addView(row, Ui.matchWrap());
     }
 
     private MaterialButton filledButton(String text) {

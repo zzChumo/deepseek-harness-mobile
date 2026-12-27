@@ -20,6 +20,7 @@ public final class Prefs {
     public static final String KEY_SSH_PASSWORD = "ssh_password";
     public static final String KEY_SETUP_DONE = "setup_done";
     public static final String KEY_NODE_MAX_OLD_SPACE_MB = "node_max_old_space_mb";
+    public static final String KEY_WEB_WATCHDOG_ENABLED = "web_watchdog_enabled";
 
     public static final int DEFAULT_SSH_PORT = 8022;
     public static final int DEFAULT_NODE_HEAP_RAM_PERCENT = 34;
@@ -119,6 +120,16 @@ public final class Prefs {
     public int resolveNodeMaxOldSpaceMb(Context ctx) {
         int custom = getNodeMaxOldSpaceMb();
         return custom > 0 ? custom : computeDefaultNodeMaxOldSpaceMb(ctx);
+    }
+
+    /** 是否启用 dsh web 稳态 HTTP 探活看门狗（默认开启）。 */
+    public boolean isWebWatchdogEnabled() {
+        return sp.getBoolean(KEY_WEB_WATCHDOG_ENABLED, true);
+    }
+
+    /** 设置是否启用 dsh web 稳态 HTTP 探活看门狗。 */
+    public void setWebWatchdogEnabled(boolean enabled) {
+        sp.edit().putBoolean(KEY_WEB_WATCHDOG_ENABLED, enabled).apply();
     }
 
     /** 读取设备总物理内存（MB，不含 zram/swap）；无额外权限要求，失败返回 0。 */

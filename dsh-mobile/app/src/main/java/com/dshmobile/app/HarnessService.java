@@ -15,10 +15,11 @@ import android.os.PowerManager;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.HttpURLConnection;
+import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,6 +43,7 @@ public class HarnessService extends Service {
     private static final long PORT_RELEASE_WAIT_MS = 3_000L;
     private static final long PORT_RELEASE_RETRY_WAIT_MS = 1_000L;
     private static final long PORT_RELEASE_POLL_MS = 150L;
+    private static final byte[] LOOPBACK_IPV4 = {127, 0, 0, 1};
     private static final long SSHD_PROBE_INTERVAL_MS = 60_000L;
     private static final long SSHD_PROBE_RETRY_MS = 5_000L;
     private static final long SSHD_STARTUP_WAIT_MS = 10_000L;
@@ -139,22 +141,34 @@ public class HarnessService extends Service {
 
     /**
      * 真实 HTTP 就绪探测（TCP 建连不代表服务已完成启动；任意 HTTP 响应码均视为已就绪）。
+     * 直接通过原生 Socket 连接数字回环地址 127.0.0.1，绕过 Android ProxySelector、
+     * VPN HTTP 代理、HttpURLConnection 连接池与 DNS / FakeDNS。
      * 严禁在主线程调用。
      */
     public static boolean isHttpReady(int port) {
-        if (port <= 0 || port >= 65536) return false;
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/").openConnection();
-            conn.setConnectTimeout(800);
-            conn.setReadTimeout(1500);
-            conn.setInstanceFollowRedirects(false);
-            conn.getResponseCode();
-            return true;
+        return probeHttpOnce(port) == null;
+    }
+
+    /** 单次回环 HTTP 探测：成功返回 null，失败返回简要原因（供 watchdog 写日志）。 */
+    private static String probeHttpOnce(int port) {
+        if (port <= 0 || port >= 65536) return "invalid port " + port;
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(InetAddress.getByAddress(LOOPBACK_IPV4), port), 800);
+            socket.setSoTimeout(1500);
+            OutputStream out = socket.getOutputStream();
+            String req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                    + "\r\nConnection: close\r\n\r\n";
+            out.write(req.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            String statusLine = br.readLine();
+            if (statusLine != null && statusLine.startsWith("HTTP/")) {
+                return null;
+            }
+            return statusLine == null ? "empty response" : "unexpected status: " + statusLine;
         } catch (IOException e) {
-            return false;
-        } finally {
-            if (conn != null) conn.disconnect();
+            return e.getClass().getSimpleName() + ": " + e.getMessage();
         }
     }
 
@@ -657,6 +671,7 @@ public class HarnessService extends Service {
                         if (!becameReady.get()) return;
                         // 2) 稳态期：周期 HTTP 探活，连续无响应时判定事件循环/Full GC 假死并主动重建
                         int probeMisses = 0;
+                        String lastProbeErr = null;
                         while (isGenActive(myGen) && p.isAlive()) {
                             long sliceMs = probeMisses > 0 ? WEB_PROBE_RETRY_MS : WEB_PROBE_INTERVAL_MS;
                             try {
@@ -665,9 +680,17 @@ public class HarnessService extends Service {
                                 return;
                             }
                             if (!isGenActive(myGen) || !p.isAlive()) return;
-                            if (isHttpReady(port)) {
+                            if (!Prefs.of(HarnessService.this).isWebWatchdogEnabled()) {
+                                probeMisses = 0;
+                                lastProbeErr = null;
+                                boostServicePriorityIfDue(myGen);
+                                continue;
+                            }
+                            String probeErr = probeHttpOnce(port);
+                            if (probeErr == null) {
                                 if (probeMisses > 0) {
                                     probeMisses = 0;
+                                    lastProbeErr = null;
                                     updateStep(myGen, State.RUNNING,
                                             "运行中（" + modeLabel + " · 127.0.0.1:" + port + "）",
                                             true, port);
@@ -675,6 +698,7 @@ public class HarnessService extends Service {
                                 boostServicePriorityIfDue(myGen);
                             } else {
                                 probeMisses++;
+                                lastProbeErr = probeErr;
                                 if (probeMisses >= WEB_PROBE_FAIL_THRESHOLD) {
                                     boolean shouldRebuild;
                                     synchronized (STATE_LOCK) {
@@ -688,7 +712,8 @@ public class HarnessService extends Service {
                                     if (!shouldRebuild) return;
                                     appendServiceLog(log, "web",
                                             "端口 127.0.0.1:" + port + " 连续 " + probeMisses
-                                                    + " 次 HTTP 探测无响应，判定服务假死，正在自动重启");
+                                                    + " 次 HTTP 探测无响应（" + lastProbeErr
+                                                    + "），判定服务假死，正在自动重启");
                                     updateStep(myGen, State.STARTING,
                                             "检测到 Web 服务无响应，正在自动重启…", true, port);
                                     ProotRunner.destroyProcess(HarnessService.this, p, "dsh-web");
