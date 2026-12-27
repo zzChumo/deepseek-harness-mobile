@@ -3,6 +3,12 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- **mobile**: Prevent duplicate settings launch, trim log dialogs, and refine labels ([`554f281e`](https://github.com/zzChumo/deepseek-harness-mobile/commit/554f281efee8f936787155a35c82bac2ad082805))
+
 ## [1.0.47-Alpha] - 2026-12-24
 
 ### Features
