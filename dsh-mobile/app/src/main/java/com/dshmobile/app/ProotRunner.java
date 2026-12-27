@@ -387,7 +387,11 @@ public final class ProotRunner {
      */
     public static Process startWeb(Context ctx, int port) throws IOException {
         boolean chroot = isChrootMode();
+        int maxOldSpaceMb = Prefs.of(ctx).resolveNodeMaxOldSpaceMb(ctx);
         String webLaunch = buildLoadProfileEnvScript(chroot)
+                // App 配置优先于容器 profile 中的手动环境变量：追加至 NODE_OPTIONS 末尾覆盖先前的 --max-old-space-size
+                + "export NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size="
+                + maxOldSpaceMb + "\"; "
                 // 传 --no-open 避免尝试拉起宿主默认浏览器（容器里必然失败，且日志多一行噪音）。
                 + "exec dsh web --host 127.0.0.1 --port " + port + " --no-open";
         if (chroot) {
