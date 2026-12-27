@@ -3,6 +3,12 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [1.0.48-Beta-1] - 2026-12-27
+
+### Bug Fixes
+
+- **mobile**: Harden HTTP probe and watchdog restart policy ([`7dfac82d`](https://github.com/zzChumo/deepseek-harness-mobile/commit/7dfac82dd2be37c3a192b0ac27d00474be86ad30))
+
 ## [1.0.48-Beta] - 2026-12-27
 
 ### Bug Fixes
