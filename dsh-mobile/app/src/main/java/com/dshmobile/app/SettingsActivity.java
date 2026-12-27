@@ -23,6 +23,7 @@ import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -37,6 +38,9 @@ import java.util.List;
 
 /** 设置：SD 映射、端口、镜像、日志、服务控制、重置。标准 Material 3 + Material You 动态取色。 */
 public class SettingsActivity extends AppCompatActivity {
+
+    private static final int LOG_TAIL_MAX_BYTES = 60_000;
+    private static final int LOG_TAIL_MAX_LINES = 100;
 
     private Prefs prefs;
     private LinearLayout list;
@@ -312,8 +316,8 @@ public class SettingsActivity extends AppCompatActivity {
                     refresh();
                 }));
         mirrorCard.addView(makeDivider());
-        addRow(mirrorCard, "npm Registry", prefs.getNpmRegistry(),
-                v -> editText("npm Registry", prefs.getNpmRegistry(), t -> {
+        addRow(mirrorCard, "NPM Registry", prefs.getNpmRegistry(),
+                v -> editText("NPM Registry", prefs.getNpmRegistry(), t -> {
                     prefs.setNpmRegistry(t.trim());
                     refresh();
                 }));
@@ -409,47 +413,113 @@ public class SettingsActivity extends AppCompatActivity {
 
     private void showLog(String name) {
         File f = new File(ProotRunner.baseDir(this), name);
-        String text = readLogTail(f, 60_000);
+        LogTail tail = readLogTail(f, LOG_TAIL_MAX_BYTES, LOG_TAIL_MAX_LINES);
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+
+        if (tail.hint != null) {
+            TextView hint = new TextView(this);
+            hint.setText(tail.hint);
+            hint.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
+            hint.setTextColor(colorOnSurfaceVariant);
+            hint.setSingleLine(true);
+            int hPad = Ui.dp(this, 24);
+            hint.setPadding(hPad, Ui.dp(this, 2), hPad, Ui.dp(this, 6));
+            container.addView(hint, Ui.matchWrap());
+        }
+
         TextView tv = new TextView(this);
-        tv.setText(text);
+        tv.setText(tail.text);
         tv.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall);
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextColor(colorOnSurfaceVariant);
         tv.setTextIsSelectable(true);
         int p = Ui.dp(this, 16);
-        tv.setPadding(p, p, p, p);
+        tv.setPadding(p, tail.hint != null ? Ui.dp(this, 4) : p, p, p);
+
         ScrollView sv = new ScrollView(this);
-        sv.addView(tv);
+        sv.addView(tv, Ui.matchWrap());
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f);
+        container.addView(sv, svLp);
+
         new MaterialAlertDialogBuilder(this)
                 .setTitle(name)
-                .setView(sv)
+                .setView(container)
                 .setPositiveButton("关闭", null)
                 .show();
+
+        sv.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
+            @Override
+            public void onGlobalLayout() {
+                if (sv.getHeight() <= 0 || tv.getHeight() <= 0) return;
+                sv.getViewTreeObserver().removeOnGlobalLayoutListener(this);
+                sv.post(() -> sv.scrollTo(0, Math.max(0, tv.getBottom() - sv.getHeight())));
+            }
+        });
     }
 
-    /** 仅 seek 读取日志文件尾部，避免超大日志整文件读入堆内存引发 OOM。 */
-    private static String readLogTail(File f, int maxBytes) {
-        if (!f.isFile()) return "暂无日志内容";
+    private static final class LogTail {
+        final String text;
+        final String hint;
+
+        LogTail(String text, String hint) {
+            this.text = text;
+            this.hint = hint;
+        }
+    }
+
+    /** 仅 seek 读取日志文件尾部并截断至最后 maxLines 行，避免超大日志 OOM 或过长滚动。 */
+    private static LogTail readLogTail(File f, int maxBytes, int maxLines) {
+        if (!f.isFile()) return new LogTail("暂无日志内容", null);
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             long len = raf.length();
-            if (len == 0) return "暂无日志内容";
+            if (len == 0) return new LogTail("暂无日志内容", null);
             long start = Math.max(0L, len - maxBytes);
+            boolean truncatedByBytes = start > 0;
             raf.seek(start);
             byte[] buf = new byte[(int) (len - start)];
             raf.readFully(buf);
-            int offset = 0;
-            if (start > 0) {
+            int minOffset = 0;
+            if (truncatedByBytes) {
                 // 从截断后的首行边界开始解码，避免首字符 UTF-8 半截乱码
                 for (int i = 0; i < buf.length; i++) {
-                    if (buf[i] == '\n') {
-                        offset = i + 1;
+                    if (buf[i] == '\n' && i + 1 < buf.length) {
+                        minOffset = i + 1;
                         break;
                     }
                 }
             }
-            return new String(buf, offset, buf.length - offset, StandardCharsets.UTF_8);
+            int offset = minOffset;
+            boolean truncatedByLines = false;
+            if (maxLines > 0 && buf.length > minOffset) {
+                int end = buf.length - 1;
+                if (buf[end] == '\n') end--;
+                int newlines = 0;
+                for (int i = end; i >= minOffset; i--) {
+                    if (buf[i] == '\n') {
+                        newlines++;
+                        if (newlines == maxLines) {
+                            offset = i + 1;
+                            truncatedByLines = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            String text = new String(buf, offset, buf.length - offset, StandardCharsets.UTF_8);
+            String hint = null;
+            if (truncatedByLines) {
+                hint = "仅显示最后 " + maxLines + " 行";
+            } else if (truncatedByBytes) {
+                hint = "仅显示日志尾部内容";
+            }
+            return new LogTail(text, hint);
         } catch (Exception e) {
-            return "日志读取失败：" + e.getMessage();
+            return new LogTail("日志读取失败：" + e.getMessage(), null);
         }
     }
 

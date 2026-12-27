@@ -30,13 +30,15 @@ public class MainActivity extends AppCompatActivity {
     private volatile boolean stopPolling;
     private volatile Thread pollThread;
     private volatile boolean shizukuRequested;
+    private volatile boolean openedSettingsManually;
+    private boolean detectingBackend;
     private int port;
 
     private static final int REQ_SHIZUKU = 2001;
     private final Runnable shizukuPermCallback = () -> {
-        if (handler == null || isFinishing() || isDestroyed()) return;
+        if (handler == null || isFinishing() || isDestroyed() || openedSettingsManually) return;
         handler.post(() -> {
-            if (isFinishing() || isDestroyed()) return;
+            if (isFinishing() || isDestroyed() || openedSettingsManually) return;
             if (ShizukuBridge.isAuthorized()) {
                 detectAndStartService();
             } else {
@@ -118,7 +120,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void maybeShowUpdate(String tag, String notes) {
-        if (isFinishing() || isDestroyed() || tag.isEmpty()) return;
+        if (isFinishing() || isDestroyed() || openedSettingsManually || tag.isEmpty()) return;
         String latest = tag.startsWith("v") ? tag.substring(1) : tag;
         if (compareVersion(latest, currentVersion()) <= 0) return;
         String body = notes == null ? "" : notes.trim();
@@ -225,8 +227,16 @@ public class MainActivity extends AppCompatActivity {
 
         MaterialButton settings = new MaterialButton(this);
         settings.setText("设置");
-        settings.setOnClickListener(v ->
-                startActivity(new Intent(this, SettingsActivity.class)));
+        settings.setOnClickListener(v -> {
+            if (openedSettingsManually) return;
+            openedSettingsManually = true;
+            stopServerPolling();
+            startActivity(new Intent(this, SettingsActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            if (!detectingBackend) {
+                finish();
+            }
+        });
         btns.addView(settings);
 
         // 启动失败时也能进终端排查容器
@@ -261,12 +271,15 @@ public class MainActivity extends AppCompatActivity {
 
     /** 启动时探测 su / sudo（优先 KernelSU）或 Shizuku，再拉起容器服务。 */
     private void detectAndStartService() {
+        detectingBackend = true;
         splashStatus.setText("正在探测容器运行时（su / sudo / Shizuku）…");
         new Thread(() -> {
             final RootDetector.RootEnv env = RootDetector.detectFresh();
             handler.post(() -> {
+                detectingBackend = false;
                 if (isFinishing() || isDestroyed()) return;
-                if (env.backend == RootDetector.Backend.PROOT
+                if (!openedSettingsManually
+                        && env.backend == RootDetector.Backend.PROOT
                         && !shizukuRequested
                         && ShizukuBridge.needsPermission()) {
                     shizukuRequested = true;
@@ -281,12 +294,20 @@ public class MainActivity extends AppCompatActivity {
 
     private void launchDetectedBackend(final RootDetector.RootEnv env) {
         if (env.backend == RootDetector.Backend.PROOT && android.os.Build.VERSION.SDK_INT >= 29) {
+            if (openedSettingsManually) {
+                finish();
+                return;
+            }
             splashStatus.setText("未检测到 Root 或已授权的 Shizuku，当前无法以非 Root proot 启动");
             return;
         }
         final long beforeGen = HarnessService.currentGeneration();
         splashStatus.setText("正在启动容器服务（" + env.shortLabel() + "）…");
         HarnessService.startService(MainActivity.this);
+        if (openedSettingsManually) {
+            finish();
+            return;
+        }
         waitForServerAndLoad(env, beforeGen);
     }
 
@@ -334,9 +355,10 @@ public class MainActivity extends AppCompatActivity {
             final boolean ok = up;
             final String err = failureMessage;
             handler.post(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (isFinishing() || isDestroyed() || openedSettingsManually) return;
                 if (ok) {
-                    startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+                    startActivity(new Intent(MainActivity.this, SettingsActivity.class)
+                            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
                     finish();
                 } else if (err != null) {
                     splashStatus.setText(err);
@@ -348,13 +370,17 @@ public class MainActivity extends AppCompatActivity {
         pollThread.start();
     }
 
-    @Override
-    protected void onDestroy() {
-        ShizukuBridge.removePermissionCallback(shizukuPermCallback);
+    private void stopServerPolling() {
         stopPolling = true;
         Thread t = pollThread;
         pollThread = null;
         if (t != null) t.interrupt();
+    }
+
+    @Override
+    protected void onDestroy() {
+        ShizukuBridge.removePermissionCallback(shizukuPermCallback);
+        stopServerPolling();
         if (handler != null) handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

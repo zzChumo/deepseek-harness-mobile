@@ -16,11 +16,14 @@ import android.os.PowerManager;
 import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -33,6 +36,15 @@ public class HarnessService extends Service {
     private static final String CHANNEL_ID = "harness";
     private static final int NOTIF_ID = 1001;
     private static final int MAX_RESTART = 5;
+    private static final long SSHD_PROBE_INTERVAL_MS = 60_000L;
+    private static final long SSHD_PROBE_RETRY_MS = 5_000L;
+    private static final long SSHD_STARTUP_WAIT_MS = 10_000L;
+    private static final int SSHD_PROBE_FAIL_THRESHOLD = 2;
+    private static final int SSHD_MAX_INSTALL_ATTEMPTS = 3;
+    private static final long[] SSHD_BACKOFF_MS = {3_000L, 6_000L, 12_000L, 30_000L, 60_000L};
+    private static final long SSHD_LOG_MAX_BYTES = 512L * 1024L;
+    private static final int SSHD_LOG_KEEP_BYTES = 128 * 1024;
+    private static final long PRIORITY_BOOST_INTERVAL_MS = 120_000L;
     /** dsh 插件加载失败行：兼容 0.1.x/0.2.x loader 行与 0.3.x startupDiagnostic 格式。 */
     private static final java.util.regex.Pattern BROKEN_PLUGIN =
             java.util.regex.Pattern.compile(
@@ -81,6 +93,7 @@ public class HarnessService extends Service {
     private static volatile HarnessService activeService;
     private static volatile Process process;
     private static volatile Process sshdProcess;
+    private static volatile long sshdLoopGen = -1L;
     private static volatile int activePort;
     private static volatile boolean startPending;
     private static volatile boolean loopRunning;
@@ -136,6 +149,25 @@ public class HarnessService extends Service {
             return false;
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * 真实 SSH 协议 Banner 探测（建立 TCP 连接并核验首行以 "SSH-" 开头）。
+     * 严禁在主线程调用。
+     */
+    public static boolean isSshReady(int port) {
+        if (port <= 0 || port >= 65536) return false;
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress("127.0.0.1", port), 800);
+            socket.setSoTimeout(1500);
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(socket.getInputStream(),
+                            java.nio.charset.StandardCharsets.US_ASCII));
+            String banner = br.readLine();
+            return banner != null && banner.startsWith("SSH-");
+        } catch (IOException e) {
+            return false;
         }
     }
 
@@ -534,7 +566,8 @@ public class HarnessService extends Service {
                     Thread pump = new Thread(() -> pumpWebOutput(p, log), "dsh-web-log");
                     pump.setDaemon(true);
                     pump.start();
-                    startSshdAsync(prefs, myGen);
+                    boostServicePriorityAsync(myGen);
+                    ensureSshdSupervisor(prefs, myGen);
                     updateStep(myGen, State.STARTING,
                             "等待 HTTP 服务就绪（" + env.shortLabel() + " · 127.0.0.1:" + port + "）…",
                             true, port);
@@ -547,6 +580,7 @@ public class HarnessService extends Service {
                             if (isHttpReady(port)) {
                                 if (isGenActive(myGen) && p.isAlive()) {
                                     becameReady.set(true);
+                                    boostServicePriorityAsync(myGen);
                                     updateStep(myGen, State.RUNNING,
                                             "运行中（" + modeLabel + " · 127.0.0.1:" + port + "）",
                                             true, port);
@@ -566,6 +600,7 @@ public class HarnessService extends Service {
                             } catch (InterruptedException e) {
                                 return;
                             }
+                            boostServicePriorityIfDue(myGen);
                         }
                     }, "dsh-web-ready");
                     readyThread.setDaemon(true);
@@ -638,6 +673,7 @@ public class HarnessService extends Service {
                     }
                     if (currentStatus.state == State.FAILED) {
                         wantRun = false;
+                        STATE_LOCK.notifyAll();
                     }
                 }
             }
@@ -801,47 +837,244 @@ public class HarnessService extends Service {
     }
 
     /**
-     * 后台启动 SSH：apt 装 openssh 可能很慢甚至失败，单独跑在别的线程并写自己的
-     * 日志（dsh-sshd.log），既不拖住 Web，也不把 dsh-web.log 刷满 apt 噪音。
+     * 为当前代际拉起唯一一个后台 sshd 守护线程：
+     * apt 装 openssh 可能较慢或失败，独立线程写 dsh-sshd.log，不阻塞 Web 主循环；
+     * sshd 被宿主 OOM/LMKD 查杀、异常退出或端口无响应时，按退避策略自动拉起。
      */
-    private void startSshdAsync(Prefs prefs, long myGen) {
-        new Thread(() -> {
-            if (!isGenActive(myGen)) return;
-            File sshLog = new File(ProotRunner.baseDir(this), "dsh-sshd.log");
-            startSshd(prefs, myGen, sshLog);
-        }, "dsh-sshd-boot").start();
+    private void ensureSshdSupervisor(Prefs prefs, long myGen) {
+        synchronized (STATE_LOCK) {
+            if (!isGenActive(myGen) || sshdLoopGen == myGen) return;
+            sshdLoopGen = myGen;
+        }
+        Thread t = new Thread(() -> runSshdLoop(prefs, myGen), "dsh-sshd-guard-" + myGen);
+        t.setDaemon(true);
+        t.start();
     }
 
-    /** 启动容器内 sshd：老容器没有就先联网补装（失败不影响 Web 服务）。 */
-    private void startSshd(Prefs prefs, long myGen, File log) {
+    private boolean hasSshdBinary() {
         if (ProotRunner.isShizukuProotMode()) {
-            ShizukuBridge.ensureSshServerInstalled(this, log);
-            if (!ShizukuBridge.isFile(ShizukuShellService.SHIZUKU_BASE + "/rootfs/usr/sbin/sshd")) {
-                return;
-            }
-        } else {
-            BootstrapInstaller.ensureSshServerInstalled(this, log);
-            if (!new File(ProotRunner.rootfsDir(this), "usr/sbin/sshd").isFile()) return;
+            return ShizukuBridge.isFile(ShizukuShellService.SHIZUKU_BASE + "/rootfs/usr/sbin/sshd");
         }
-        if (!isGenActive(myGen)) return;
-        Process existing = sshdProcess;
-        if (existing != null && existing.isAlive()) return;
-        ProotRunner.killStaleChrootProcess(this, "dsh-sshd");
-        if (!isGenActive(myGen)) return;
+        return new File(ProotRunner.rootfsDir(this), "usr/sbin/sshd").isFile();
+    }
+
+    /** 确保容器内已安装 openssh-server；偶发网络失败时做有限退避重试。 */
+    private boolean ensureSshdInstalled(long myGen, File log) {
+        for (int attempt = 1; attempt <= SSHD_MAX_INSTALL_ATTEMPTS && isGenActive(myGen); attempt++) {
+            if (hasSshdBinary()) return true;
+            if (ProotRunner.isShizukuProotMode()) {
+                ShizukuBridge.ensureSshServerInstalled(this, log);
+            } else {
+                BootstrapInstaller.ensureSshServerInstalled(this, log);
+            }
+            if (hasSshdBinary()) return true;
+            if (attempt < SSHD_MAX_INSTALL_ATTEMPTS) {
+                long delayMs = attempt == 1 ? 30_000L : 60_000L;
+                appendServiceLog(log, "sshd",
+                        "openssh-server 尚未就绪（第 " + attempt + "/" + SSHD_MAX_INSTALL_ATTEMPTS
+                                + " 次），" + (delayMs / 1000) + "s 后重试");
+                if (!sleepInterruptibly(myGen, delayMs)) return false;
+            }
+        }
+        return hasSshdBinary();
+    }
+
+    /**
+     * sshd 守护主循环（绑定到 myGen 代际）：
+     * 1. 通过 Process.waitFor 实时感知被 OOM/LMKD 查杀或崩溃退出并立即按退避拉起；
+     * 2. 启动后校验真实 SSH Banner，稳态期每 60s 轻量探活，连续 2 次无响应则重建进程。
+     */
+    private void runSshdLoop(Prefs prefs, long myGen) {
+        File baseDir = ProotRunner.baseDir(this);
+        //noinspection ResultOfMethodCallIgnored
+        baseDir.mkdirs();
+        File log = new File(baseDir, "dsh-sshd.log");
+        int consecutiveFailures = 0;
         try {
-            Process s = ProotRunner.startSshd(this, prefs.getSshPort(), log);
-            boolean keepSshd;
+            if (!ensureSshdInstalled(myGen, log)) return;
+            while (isGenActive(myGen)) {
+                final int sshPort = prefs.getSshPort();
+                Process s;
+                synchronized (STATE_LOCK) {
+                    s = sshdProcess;
+                }
+                boolean reused = (s != null && s.isAlive());
+                if (!reused) {
+                    trimLogIfLarge(log, SSHD_LOG_MAX_BYTES, SSHD_LOG_KEEP_BYTES);
+                    ProotRunner.killStaleChrootProcess(this, "dsh-sshd");
+                    if (!isGenActive(myGen)) break;
+                    try {
+                        appendServiceLog(log, "sshd",
+                                "正在启动 sshd（127.0.0.1:" + sshPort + "，第 "
+                                        + (consecutiveFailures + 1) + " 次尝试）");
+                        s = ProotRunner.startSshd(this, sshPort, log);
+                    } catch (IOException e) {
+                        consecutiveFailures++;
+                        long delayMs = sshdBackoffMs(consecutiveFailures);
+                        appendServiceLog(log, "sshd",
+                                "启动失败：" + e.getMessage() + "，" + (delayMs / 1000) + "s 后重试");
+                        if (!sleepInterruptibly(myGen, delayMs)) break;
+                        continue;
+                    }
+                    boolean keepSshd;
+                    boolean newerGenActive;
+                    synchronized (STATE_LOCK) {
+                        keepSshd = isGenActive(myGen);
+                        newerGenActive = wantRun && GENERATION.get() != myGen;
+                        if (keepSshd) {
+                            sshdProcess = s;
+                        }
+                    }
+                    if (!keepSshd) {
+                        if (newerGenActive) {
+                            s.destroyForcibly();
+                        } else {
+                            ProotRunner.destroyProcess(this, s, "dsh-sshd");
+                        }
+                        break;
+                    }
+                }
+
+                // 1) 启动就绪核验：最多等待 10s 确认 127.0.0.1:<sshPort> 返回 SSH Banner
+                boolean becameReady = reused && isSshReady(sshPort);
+                boolean exited = false;
+                int exitCode = -1;
+                long startDeadline = System.currentTimeMillis() + SSHD_STARTUP_WAIT_MS;
+                while (!becameReady && isGenActive(myGen)) {
+                    try {
+                        if (s.waitFor(500L, TimeUnit.MILLISECONDS)) {
+                            exited = true;
+                            exitCode = s.exitValue();
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (isSshReady(sshPort)) {
+                        becameReady = true;
+                        consecutiveFailures = 0;
+                        appendServiceLog(log, "sshd", "已就绪（127.0.0.1:" + sshPort + "）");
+                        boostServicePriorityAsync(myGen);
+                        break;
+                    }
+                    if (System.currentTimeMillis() >= startDeadline) {
+                        break;
+                    }
+                }
+
+                // 2) 稳态守护：waitFor 阻塞等待进程退出（毫秒级响应查杀），每 60s 轻量探活一次
+                int probeMisses = becameReady ? 0 : 1;
+                long startedAt = System.currentTimeMillis();
+                while (!exited && isGenActive(myGen)) {
+                    long sliceMs = probeMisses > 0 ? SSHD_PROBE_RETRY_MS : SSHD_PROBE_INTERVAL_MS;
+                    try {
+                        if (s.waitFor(sliceMs, TimeUnit.MILLISECONDS)) {
+                            exited = true;
+                            exitCode = s.exitValue();
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (!isGenActive(myGen)) break;
+                    if (isSshReady(sshPort)) {
+                        if (!becameReady) {
+                            becameReady = true;
+                            appendServiceLog(log, "sshd", "已就绪（127.0.0.1:" + sshPort + "）");
+                            boostServicePriorityAsync(myGen);
+                        }
+                        probeMisses = 0;
+                        consecutiveFailures = 0;
+                        boostServicePriorityIfDue(myGen);
+                    } else {
+                        probeMisses++;
+                        if (probeMisses >= SSHD_PROBE_FAIL_THRESHOLD) {
+                            boolean shouldRebuild;
+                            synchronized (STATE_LOCK) {
+                                shouldRebuild = isGenActive(myGen) && sshdProcess == s;
+                                if (shouldRebuild) sshdProcess = null;
+                            }
+                            if (!shouldRebuild) break;
+                            appendServiceLog(log, "sshd",
+                                    "端口 127.0.0.1:" + sshPort + " 连续 " + probeMisses
+                                            + " 次探测无响应，正在重建 sshd");
+                            ProotRunner.destroyProcess(this, s, "dsh-sshd");
+                            exited = true;
+                            exitCode = -2;
+                            break;
+                        }
+                    }
+                }
+
+                synchronized (STATE_LOCK) {
+                    if (sshdProcess == s) sshdProcess = null;
+                }
+                if (!isGenActive(myGen)) break;
+                if (becameReady && (System.currentTimeMillis() - startedAt) >= 60_000L) {
+                    consecutiveFailures = 0;
+                }
+                consecutiveFailures++;
+                long delayMs = sshdBackoffMs(consecutiveFailures);
+                if (exitCode != -2) {
+                    appendServiceLog(log, "sshd",
+                            "进程异常退出（exit=" + exitCode + "），" + (delayMs / 1000) + "s 后自动拉起");
+                }
+                if (!sleepInterruptibly(myGen, delayMs)) break;
+            }
+        } finally {
             synchronized (STATE_LOCK) {
-                keepSshd = isGenActive(myGen);
-                if (keepSshd) {
-                    sshdProcess = s;
+                if (sshdLoopGen == myGen) {
+                    sshdLoopGen = -1L;
                 }
             }
-            if (!keepSshd) {
-                ProotRunner.destroyProcess(this, s, "dsh-sshd");
+        }
+    }
+
+    private static long sshdBackoffMs(int consecutiveFailures) {
+        int idx = Math.max(0, Math.min(consecutiveFailures - 1, SSHD_BACKOFF_MS.length - 1));
+        return SSHD_BACKOFF_MS[idx];
+    }
+
+    private volatile long lastPriorityBoostAtMs;
+    private final AtomicBoolean priorityBoostRunning = new AtomicBoolean(false);
+
+    private void boostServicePriorityIfDue(long myGen) {
+        long now = System.currentTimeMillis();
+        if (now - lastPriorityBoostAtMs >= PRIORITY_BOOST_INTERVAL_MS) {
+            boostServicePriorityAsync(myGen);
+        }
+    }
+
+    /** 后台按需加固宿主与容器关键进程的 oom_score_adj / cgroup / nice（不阻塞服务线程）。 */
+    private void boostServicePriorityAsync(long myGen) {
+        if (!ProotRunner.isChrootMode() || !isGenActive(myGen)) return;
+        if (!priorityBoostRunning.compareAndSet(false, true)) return;
+        Thread t = new Thread(() -> {
+            try {
+                if (!isGenActive(myGen)) return;
+                ProotRunner.boostChrootServicePriority(this);
+                lastPriorityBoostAtMs = System.currentTimeMillis();
+            } finally {
+                priorityBoostRunning.set(false);
             }
-        } catch (IOException e) {
-            appendServiceLog(log, "sshd", "启动失败：" + e.getMessage());
+        }, "dsh-prio-boost");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 防止长期守护运行下 dsh-sshd.log 无限膨胀：超过阈值时保留尾部内容。 */
+    private static void trimLogIfLarge(File logFile, long maxBytes, int keepBytes) {
+        if (logFile == null || !logFile.isFile() || logFile.length() <= maxBytes) return;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(logFile, "r")) {
+            long len = raf.length();
+            int readLen = (int) Math.min(len, keepBytes);
+            byte[] tail = new byte[readLen];
+            raf.seek(len - readLen);
+            raf.readFully(tail);
+            java.nio.file.Files.write(logFile.toPath(), tail);
+        } catch (Exception ignored) {
         }
     }
 
