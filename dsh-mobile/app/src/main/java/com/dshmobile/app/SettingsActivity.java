@@ -273,7 +273,7 @@ public class SettingsActivity extends AppCompatActivity {
                 }));
 
         // ---- 后台运行 ----
-        addHeader("后台运行");
+        addHeader("后台运行（启动时需关闭VPN以防线程阻塞）");
         LinearLayout keepCard = addCard();
         android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
         boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());

@@ -41,7 +41,7 @@ public class HarnessService extends Service {
     private static final int NOTIF_ID = 1001;
     private static final int MAX_RESTART = 5;
     private static final long WEB_PROBE_INTERVAL_MS = 30_000L;
-    private static final long WEB_PROBE_STARTUP_GRACE_MS = 45_000L;
+    private static final long WEB_PROBE_STARTUP_GRACE_MS = 10_000L;
     private static final long WEB_PROBE_RETRY_MS = 8_000L;
     private static final int WEB_PROBE_FAIL_THRESHOLD = 3;
     private static final int WEB_PROBE_CONNECT_TIMEOUT_MS = 1_000;
