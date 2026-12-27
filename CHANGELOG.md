@@ -3,6 +3,40 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
+## [1.0.48-Beta-1] - 2026-12-27
+
+### Bug Fixes
+
+- **mobile**: Harden HTTP probe and watchdog restart policy ([`7dfac82d`](https://github.com/zzChumo/deepseek-harness-mobile/commit/7dfac82dd2be37c3a192b0ac27d00474be86ad30))
+
+## [1.0.48-Beta] - 2026-12-27
+
+### Bug Fixes
+
+- **mobile**: Use direct loopback socket for HTTP probe and add watchdog toggle ([`86e18676`](https://github.com/zzChumo/deepseek-harness-mobile/commit/86e186767d33dba5385996cdb069a635e1f8e35d))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.48-Beta (10481) ([`1b89dcf6`](https://github.com/zzChumo/deepseek-harness-mobile/commit/1b89dcf6fc7f13f70a4bc6fb301f2edbf4b8a633))
+
+## [1.0.48-Alpha] - 2026-12-27
+
+### Features
+
+- **mobile**: Add configurable V8 heap limit, HTTP watchdog recovery, and port-release wait ([`55d66b77`](https://github.com/zzChumo/deepseek-harness-mobile/commit/55d66b77ca504b482878cfe0b27197723c507161))
+
+### Bug Fixes
+
+- **mobile**: Prevent duplicate settings launch, trim log dialogs, and refine labels ([`554f281e`](https://github.com/zzChumo/deepseek-harness-mobile/commit/554f281efee8f936787155a35c82bac2ad082805))
+
+### Documentation
+
+- Update README notices and ignore backup files ([`b83b822a`](https://github.com/zzChumo/deepseek-harness-mobile/commit/b83b822a0b00b8a27f39b892800e138fab58d2e2))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.48-Alpha (10480) ([`703c935f`](https://github.com/zzChumo/deepseek-harness-mobile/commit/703c935f527fa7b87b50b768cc6477e38d3ccb47))
+
 ## [1.0.47-Alpha] - 2026-12-24
 
 ### Features

@@ -9,6 +9,7 @@ import com.google.android.material.color.DynamicColors;
 import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.divider.MaterialDivider;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
@@ -20,7 +21,9 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.text.InputType;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -270,7 +273,7 @@ public class SettingsActivity extends AppCompatActivity {
                 }));
 
         // ---- 后台运行 ----
-        addHeader("后台运行");
+        addHeader("后台运行（启动时需关闭VPN以防线程阻塞）");
         LinearLayout keepCard = addCard();
         android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
         boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
@@ -299,6 +302,16 @@ public class SettingsActivity extends AppCompatActivity {
                     } catch (Exception e) {
                         toast("无法打开应用详情");
                     }
+                });
+        keepCard.addView(makeDivider());
+        addRow(keepCard, "V8 老生代堆上限", v8HeapDisplay(), v -> promptV8HeapLimit());
+        keepCard.addView(makeDivider());
+        addSwitchRow(keepCard, "HTTP 探活 Watchdog",
+                "稳态期每 30 秒探测端口，连续 3 次无响应时自动重启服务",
+                prefs.isWebWatchdogEnabled(),
+                enabled -> {
+                    prefs.setWebWatchdogEnabled(enabled);
+                    toast(enabled ? "已开启 Watchdog 稳态探活" : "已关闭 Watchdog 稳态探活");
                 });
 
         // ---- 软件源 ----
@@ -366,6 +379,88 @@ public class SettingsActivity extends AppCompatActivity {
         String sd = prefs.getSdPath();
         if (sd == null) return "未配置（默认挂载 /mnt/shared）";
         return sd + (new File(sd).isDirectory() ? "" : "（路径不存在）");
+    }
+
+    private String v8HeapDisplay() {
+        int custom = prefs.getNodeMaxOldSpaceMb();
+        long totalRamMb = Prefs.readTotalPhysicalRamMb(this);
+        int defMb = Prefs.computeDefaultNodeMaxOldSpaceMb(this);
+        if (custom > 0) {
+            return custom + " MB（自定义，默认 " + defMb + " MB）";
+        }
+        if (totalRamMb > 0L) {
+            long scaled = (totalRamMb * Prefs.DEFAULT_NODE_HEAP_RAM_PERCENT) / 100L;
+            if (scaled < Prefs.MIN_NODE_MAX_OLD_SPACE_MB) {
+                return defMb + " MB（自动下限，物理内存 " + totalRamMb + " MB）";
+            }
+            return defMb + " MB（自动，物理内存 " + totalRamMb + " MB 的 "
+                    + Prefs.DEFAULT_NODE_HEAP_RAM_PERCENT + "%）";
+        }
+        return defMb + " MB（自动）";
+    }
+
+    private void promptV8HeapLimit() {
+        int custom = prefs.getNodeMaxOldSpaceMb();
+        int defMb = Prefs.computeDefaultNodeMaxOldSpaceMb(this);
+        long totalRamMb = Prefs.readTotalPhysicalRamMb(this);
+
+        TextInputLayout til = new TextInputLayout(
+                this, null, com.google.android.material.R.attr.textInputFilledStyle);
+        til.setHint("V8 老生代堆上限（MB）");
+        til.setSuffixText("MB");
+        til.setPlaceholderText(String.valueOf(defMb));
+        String ramInfo = totalRamMb > 0L
+                ? "物理内存 " + totalRamMb + " MB × " + Prefs.DEFAULT_NODE_HEAP_RAM_PERCENT + "% = " + defMb + " MB"
+                : "当前自动值 " + defMb + " MB";
+        til.setHelperText("留空或恢复自动：" + ramInfo + "（下限 "
+                + Prefs.MIN_NODE_MAX_OLD_SPACE_MB + " MB），优先级高于容器环境变量");
+
+        TextInputEditText et = new TextInputEditText(til.getContext());
+        et.setInputType(InputType.TYPE_CLASS_NUMBER);
+        et.setSingleLine(true);
+        if (custom > 0) {
+            et.setText(String.valueOf(custom));
+        }
+        til.addView(et, Ui.matchWrap());
+
+        FrameLayout box = new FrameLayout(this);
+        int h = Ui.dp(this, 24);
+        box.setPadding(h, Ui.dp(this, 8), h, 0);
+        box.addView(til, Ui.matchWrap());
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("V8 老生代堆上限")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    CharSequence raw = et.getText();
+                    String s = raw == null ? "" : raw.toString().trim();
+                    if (s.isEmpty()) {
+                        prefs.setNodeMaxOldSpaceMb(0);
+                        toast("已恢复自动配置（" + defMb + " MB），重启服务后生效");
+                        refresh();
+                        return;
+                    }
+                    try {
+                        int mb = Integer.parseInt(s);
+                        if (mb >= Prefs.MIN_NODE_MAX_OLD_SPACE_MB
+                                && mb <= Prefs.MAX_NODE_MAX_OLD_SPACE_MB) {
+                            prefs.setNodeMaxOldSpaceMb(mb);
+                            toast("配置已保存，重启服务后生效");
+                            refresh();
+                            return;
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                    toast("堆上限无效（有效范围 " + Prefs.MIN_NODE_MAX_OLD_SPACE_MB
+                            + "-" + Prefs.MAX_NODE_MAX_OLD_SPACE_MB + " MB）");
+                })
+                .setNeutralButton("恢复自动", (d, w) -> {
+                    prefs.setNodeMaxOldSpaceMb(0);
+                    toast("已恢复自动配置（" + defMb + " MB），重启服务后生效");
+                    refresh();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void pickSdDir() {
@@ -671,6 +766,53 @@ public class SettingsActivity extends AppCompatActivity {
         }
         parent.addView(row, Ui.matchWrap());
         return subView;
+    }
+
+    private interface SwitchToggleListener {
+        void onToggled(boolean checked);
+    }
+
+    private void addSwitchRow(LinearLayout parent, String title, String subtitle,
+                              boolean checked, SwitchToggleListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
+        t.setTextColor(colorOnSurface);
+        textCol.addView(t);
+        if (subtitle != null) {
+            TextView subView = new TextView(this);
+            subView.setText(subtitle);
+            subView.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
+            subView.setTextColor(colorOnSurfaceVariant);
+            LinearLayout.LayoutParams slp = Ui.matchWrap();
+            slp.topMargin = Ui.dp(this, 2);
+            textCol.addView(subView, slp);
+        }
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textLp.setMarginEnd(Ui.dp(this, 12));
+        row.addView(textCol, textLp);
+
+        MaterialSwitch sw = new MaterialSwitch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (listener != null) listener.onToggled(isChecked);
+        });
+        row.addView(sw, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setBackgroundResource(selectableBgResId);
+        row.setOnClickListener(v -> sw.toggle());
+        parent.addView(row, Ui.matchWrap());
     }
 
     private MaterialButton filledButton(String text) {

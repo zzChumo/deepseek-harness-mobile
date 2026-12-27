@@ -15,10 +15,14 @@ import android.os.PowerManager;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.HttpURLConnection;
+import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.Socket;
-import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -36,6 +40,21 @@ public class HarnessService extends Service {
     private static final String CHANNEL_ID = "harness";
     private static final int NOTIF_ID = 1001;
     private static final int MAX_RESTART = 5;
+    private static final long WEB_PROBE_INTERVAL_MS = 30_000L;
+    private static final long WEB_PROBE_STARTUP_GRACE_MS = 10_000L;
+    private static final long WEB_PROBE_RETRY_MS = 8_000L;
+    private static final int WEB_PROBE_FAIL_THRESHOLD = 3;
+    private static final int WEB_PROBE_CONNECT_TIMEOUT_MS = 1_000;
+    private static final int WEB_PROBE_READ_TIMEOUT_MS = 5_000;
+    private static final int WEB_HUNG_RESTART_MAX = 3;
+    private static final long WEB_HUNG_STABLE_WINDOW_MS = 180_000L;
+    private static final long[] WEB_HUNG_BACKOFF_MS = {3_000L, 10_000L, 30_000L};
+    private static final long PORT_RELEASE_WAIT_MS = 3_000L;
+    private static final long PORT_RELEASE_RETRY_WAIT_MS = 2_000L;
+    private static final long PORT_RELEASE_POLL_MS = 150L;
+    private static final byte[] LOOPBACK_IPV4 = {127, 0, 0, 1};
+    private static final DateTimeFormatter LOG_TIME_FMT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final long SSHD_PROBE_INTERVAL_MS = 60_000L;
     private static final long SSHD_PROBE_RETRY_MS = 5_000L;
     private static final long SSHD_STARTUP_WAIT_MS = 10_000L;
@@ -133,23 +152,70 @@ public class HarnessService extends Service {
 
     /**
      * 真实 HTTP 就绪探测（TCP 建连不代表服务已完成启动；任意 HTTP 响应码均视为已就绪）。
+     * 直接通过原生 Socket 连接数字回环地址 127.0.0.1，绕过 Android ProxySelector、
+     * VPN HTTP 代理、HttpURLConnection 连接池与 DNS / FakeDNS。
      * 严禁在主线程调用。
      */
     public static boolean isHttpReady(int port) {
+        return probeHttpOnce(port) == null;
+    }
+
+    /** 单次回环 HTTP 探测：成功返回 null，失败返回简要原因（供 watchdog 写日志）。 */
+    private static String probeHttpOnce(int port) {
+        if (port <= 0 || port >= 65536) return "invalid port " + port;
+        long startMs = System.currentTimeMillis();
+        String phase = "connect";
+        try (Socket socket = new Socket(Proxy.NO_PROXY)) {
+            socket.setTcpNoDelay(true);
+            socket.connect(new InetSocketAddress(InetAddress.getByAddress(LOOPBACK_IPV4), port),
+                    WEB_PROBE_CONNECT_TIMEOUT_MS);
+            socket.setSoTimeout(WEB_PROBE_READ_TIMEOUT_MS);
+            phase = "write";
+            OutputStream out = socket.getOutputStream();
+            String req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                    + "\r\nConnection: close\r\n\r\n";
+            out.write(req.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            phase = "read";
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            String statusLine = br.readLine();
+            if (statusLine != null && statusLine.startsWith("HTTP/")) {
+                return null;
+            }
+            long elapsed = System.currentTimeMillis() - startMs;
+            return (statusLine == null ? "read: empty response" : "read: unexpected status: " + statusLine)
+                    + " (" + elapsed + "ms)";
+        } catch (IOException e) {
+            long elapsed = System.currentTimeMillis() - startMs;
+            return phase + ": " + e.getClass().getSimpleName() + ": " + e.getMessage()
+                    + " (" + elapsed + "ms)";
+        }
+    }
+
+    /** 轻量检测本机端口是否仍处于监听状态（不依赖 root 或 Shizuku 权限）。 */
+    private static boolean isPortListening(int port) {
         if (port <= 0 || port >= 65536) return false;
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/").openConnection();
-            conn.setConnectTimeout(800);
-            conn.setReadTimeout(1500);
-            conn.setInstanceFollowRedirects(false);
-            conn.getResponseCode();
+        try (Socket socket = new Socket(Proxy.NO_PROXY)) {
+            socket.connect(new InetSocketAddress(InetAddress.getByAddress(LOOPBACK_IPV4), port), 500);
             return true;
         } catch (IOException e) {
             return false;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+    }
+
+    /** 等待旧进程释放监听套接字，避免重启 dsh web 时连续触发 EADDRINUSE。 */
+    private boolean waitForPortReleased(long myGen, int port, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (isGenActive(myGen)) {
+            if (!isPortListening(port)) return true;
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0L) return false;
+            if (!sleepInterruptibly(myGen, Math.min(PORT_RELEASE_POLL_MS, remaining))) {
+                return false;
+            }
+        }
+        return false;
     }
 
     /**
@@ -158,8 +224,9 @@ public class HarnessService extends Service {
      */
     public static boolean isSshReady(int port) {
         if (port <= 0 || port >= 65536) return false;
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress("127.0.0.1", port), 800);
+        try (Socket socket = new Socket(Proxy.NO_PROXY)) {
+            socket.setTcpNoDelay(true);
+            socket.connect(new InetSocketAddress(InetAddress.getByAddress(LOOPBACK_IPV4), port), 800);
             socket.setSoTimeout(1500);
             java.io.BufferedReader br = new java.io.BufferedReader(
                     new java.io.InputStreamReader(socket.getInputStream(),
@@ -493,6 +560,7 @@ public class HarnessService extends Service {
         }
         Prefs prefs = Prefs.of(this);
         int restarts = 0;
+        int hungRestarts = 0;
         try {
             while (isGenActive(myGen)) {
                 final int port = prefs.getPort();
@@ -548,6 +616,41 @@ public class HarnessService extends Service {
                     // 先清理上次强杀 App 后可能残留的 chroot / Shizuku 孤儿进程，避免 EADDRINUSE 反复崩溃重启
                     ProotRunner.killStaleChrootProcess(this, "dsh-web");
                     if (!isGenActive(myGen)) break;
+                    boolean portFree = waitForPortReleased(myGen, port, PORT_RELEASE_WAIT_MS);
+                    if (!portFree && isGenActive(myGen)) {
+                        appendServiceLog(log, "web",
+                                "端口 127.0.0.1:" + port + " 仍被占用，再次尝试清理残留进程");
+                        ProotRunner.killStaleChrootProcess(this, "dsh-web");
+                        if (!isGenActive(myGen)) break;
+                        portFree = waitForPortReleased(myGen, port, PORT_RELEASE_RETRY_WAIT_MS);
+                    }
+                    if (!isGenActive(myGen)) break;
+                    if (!portFree) {
+                        restarts++;
+                        appendServiceLog(log, "web",
+                                "端口 127.0.0.1:" + port + " 持续被占用，暂缓启动（" + restarts + "/" + MAX_RESTART + "）");
+                        if (restarts > MAX_RESTART) {
+                            updateStep(myGen, State.FAILED,
+                                    "端口 127.0.0.1:" + port + " 持续被占用，已停止自动重试（详见 dsh-web.log）", false, port);
+                            releaseWakeLock();
+                            break;
+                        }
+                        updateStep(myGen, State.STARTING,
+                                "端口 127.0.0.1:" + port + " 仍被占用，3s 后重试（" + restarts + "/" + MAX_RESTART + "）…", true, port);
+                        if (!sleepInterruptibly(myGen, 3000L)) break;
+                        continue;
+                    }
+                    if (!isGenActive(myGen)) break;
+                    int customHeapMb = prefs.getNodeMaxOldSpaceMb();
+                    int effectiveHeapMb = prefs.resolveNodeMaxOldSpaceMb(this);
+                    long totalRamMb = Prefs.readTotalPhysicalRamMb(this);
+                    String heapMode = customHeapMb > 0
+                            ? "自定义"
+                            : ("自动，" + Prefs.DEFAULT_NODE_HEAP_RAM_PERCENT + "% / 下限 "
+                                    + Prefs.MIN_NODE_MAX_OLD_SPACE_MB + "MB");
+                    appendServiceLog(log, "v8-heap",
+                            "max_old_space=" + effectiveHeapMb + "MB（" + heapMode
+                                    + (totalRamMb > 0L ? "，物理内存 " + totalRamMb + "MB" : "") + "）");
                     // 先起 Web：容器 SSH 要 apt 装 openssh，网络差时可能耗时数十秒甚至
                     // 失败重试，绝不能挡在 Web 关键路径前（否则界面迟迟进不去）。
                     final Process p = ProotRunner.startWeb(this, port);
@@ -563,7 +666,8 @@ public class HarnessService extends Service {
                         ProotRunner.destroyProcess(this, p, "dsh-web");
                         break;
                     }
-                    Thread pump = new Thread(() -> pumpWebOutput(p, log), "dsh-web-log");
+                    final AtomicBoolean v8OomDetected = new AtomicBoolean(false);
+                    Thread pump = new Thread(() -> pumpWebOutput(p, log, v8OomDetected), "dsh-web-log");
                     pump.setDaemon(true);
                     pump.start();
                     boostServicePriorityAsync(myGen);
@@ -572,20 +676,24 @@ public class HarnessService extends Service {
                             "等待 HTTP 服务就绪（" + env.shortLabel() + " · 127.0.0.1:" + port + "）…",
                             true, port);
                     final AtomicBoolean becameReady = new AtomicBoolean(false);
+                    final AtomicLong readyAtMs = new AtomicLong(0L);
+                    final AtomicBoolean hungRestart = new AtomicBoolean(false);
                     final String modeLabel = env.shortLabel();
-                    Thread readyThread = new Thread(() -> {
+                    Thread watchdogThread = new Thread(() -> {
                         long startedAt = System.currentTimeMillis();
                         boolean warnedSlow = false;
+                        // 1) 启动期：等待首次 HTTP 就绪
                         while (isGenActive(myGen) && p.isAlive()) {
                             if (isHttpReady(port)) {
                                 if (isGenActive(myGen) && p.isAlive()) {
                                     becameReady.set(true);
+                                    readyAtMs.set(System.currentTimeMillis());
                                     boostServicePriorityAsync(myGen);
                                     updateStep(myGen, State.RUNNING,
                                             "运行中（" + modeLabel + " · 127.0.0.1:" + port + "）",
                                             true, port);
                                 }
-                                return;
+                                break;
                             }
                             long elapsed = System.currentTimeMillis() - startedAt;
                             long sleepMs = elapsed < 90_000L ? 500L : 3000L;
@@ -602,14 +710,78 @@ public class HarnessService extends Service {
                             }
                             boostServicePriorityIfDue(myGen);
                         }
-                    }, "dsh-web-ready");
-                    readyThread.setDaemon(true);
-                    readyThread.start();
+                        if (!becameReady.get()) return;
+                        // 2) 稳态期：周期 HTTP 探活，连续无响应时判定事件循环/Full GC 假死并主动重建
+                        int probeMisses = 0;
+                        String lastProbeErr = null;
+                        boolean firstSteadyProbe = true;
+                        while (isGenActive(myGen) && p.isAlive()) {
+                            long sliceMs = probeMisses > 0
+                                    ? WEB_PROBE_RETRY_MS
+                                    : (firstSteadyProbe ? WEB_PROBE_STARTUP_GRACE_MS : WEB_PROBE_INTERVAL_MS);
+                            firstSteadyProbe = false;
+                            try {
+                                Thread.sleep(sliceMs);
+                            } catch (InterruptedException e) {
+                                return;
+                            }
+                            if (!isGenActive(myGen) || !p.isAlive()) return;
+                            if (!Prefs.of(HarnessService.this).isWebWatchdogEnabled()) {
+                                probeMisses = 0;
+                                lastProbeErr = null;
+                                if (currentStatus.state != State.RUNNING) {
+                                    updateStep(myGen, State.RUNNING,
+                                            "运行中（" + modeLabel + " · 127.0.0.1:" + port + "）",
+                                            true, port);
+                                }
+                                boostServicePriorityIfDue(myGen);
+                                continue;
+                            }
+                            String probeErr = probeHttpOnce(port);
+                            if (probeErr == null) {
+                                if (probeMisses > 0) {
+                                    probeMisses = 0;
+                                    lastProbeErr = null;
+                                    updateStep(myGen, State.RUNNING,
+                                            "运行中（" + modeLabel + " · 127.0.0.1:" + port + "）",
+                                            true, port);
+                                }
+                                boostServicePriorityIfDue(myGen);
+                            } else {
+                                probeMisses++;
+                                lastProbeErr = probeErr;
+                                if (probeMisses >= WEB_PROBE_FAIL_THRESHOLD) {
+                                    boolean shouldRebuild;
+                                    synchronized (STATE_LOCK) {
+                                        shouldRebuild = isGenActive(myGen) && process == p;
+                                        if (shouldRebuild) {
+                                            hungRestart.set(true);
+                                            process = null;
+                                            activePort = 0;
+                                        }
+                                    }
+                                    if (!shouldRebuild) return;
+                                    appendServiceLog(log, "web",
+                                            "端口 127.0.0.1:" + port + " 连续 " + probeMisses
+                                                    + " 次 HTTP 探测无响应（" + lastProbeErr
+                                                    + "），判定服务假死，正在自动重启");
+                                    updateStep(myGen, State.STARTING,
+                                            "检测到 Web 服务无响应，正在自动重启…", true, port);
+                                    ProotRunner.destroyProcess(HarnessService.this, p, "dsh-web");
+                                    return;
+                                }
+                            }
+                        }
+                    }, "dsh-web-watchdog");
+                    watchdogThread.setDaemon(true);
+                    watchdogThread.start();
 
                     int code = p.waitFor();
-                    readyThread.interrupt();
+                    if (!hungRestart.get()) {
+                        watchdogThread.interrupt();
+                    }
                     try {
-                        readyThread.join(1000);
+                        watchdogThread.join(hungRestart.get() ? 4000 : 1000);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
@@ -639,6 +811,50 @@ public class HarnessService extends Service {
                         updateStep(myGen, State.STARTING,
                                 "已隔离不兼容插件 " + broken + "，正在重启服务…", true, port);
                         if (!sleepInterruptibly(myGen, 1000L)) break;
+                        continue;
+                    }
+                    if (hungRestart.get()) {
+                        long readyAt = readyAtMs.get();
+                        if (readyAt > 0L && (System.currentTimeMillis() - readyAt) >= WEB_HUNG_STABLE_WINDOW_MS) {
+                            hungRestarts = 0;
+                        }
+                        hungRestarts++;
+                        if (hungRestarts > WEB_HUNG_RESTART_MAX) {
+                            appendServiceLog(log, "web",
+                                    "连续 " + WEB_HUNG_RESTART_MAX
+                                            + " 次因 HTTP 无响应自动重启仍未稳定，已停止自动重启（可在设置中关闭 HTTP 探活 Watchdog）");
+                            updateStep(myGen, State.FAILED,
+                                    "Web 服务连续无响应，已停止自动重启（详见 dsh-web.log）", false, port);
+                            releaseWakeLock();
+                            break;
+                        }
+                        long backoffMs = WEB_HUNG_BACKOFF_MS[Math.min(hungRestarts - 1, WEB_HUNG_BACKOFF_MS.length - 1)];
+                        updateStep(myGen, State.STARTING,
+                                "Web 服务无响应，" + (backoffMs / 1000L) + "s 后自动重启（"
+                                        + hungRestarts + "/" + WEB_HUNG_RESTART_MAX + "）…", true, port);
+                        if (!sleepInterruptibly(myGen, backoffMs)) break;
+                        continue;
+                    }
+                    if (v8OomDetected.get()) {
+                        appendServiceLog(log, "web",
+                                "检测到 V8 堆内存溢出（JavaScript heap out of memory），3s 后自动重启");
+                        if (becameReady.get()) {
+                            updateStep(myGen, State.STARTING,
+                                    "检测到 V8 堆内存溢出，3s 后自动重启…", true, port);
+                            if (!sleepInterruptibly(myGen, 3000L)) break;
+                            continue;
+                        }
+                        restarts++;
+                        if (restarts > MAX_RESTART) {
+                            updateStep(myGen, State.FAILED,
+                                    "启动阶段连续 V8 堆内存溢出，已停止自动重启（详见 dsh-web.log）", false, port);
+                            releaseWakeLock();
+                            break;
+                        }
+                        updateStep(myGen, State.STARTING,
+                                "启动阶段 V8 堆内存溢出，3s 后重试（" + restarts + "/" + MAX_RESTART + "）…",
+                                true, port);
+                        if (!sleepInterruptibly(myGen, 3000L)) break;
                         continue;
                     }
                     restarts++;
@@ -681,10 +897,10 @@ public class HarnessService extends Service {
     }
 
     /**
-     * 实时吞掉 dsh web 的 stdout：逐行写入日志，并检查插件加载失败。
+     * 实时吞掉 dsh web 的 stdout：逐行写入日志，并检查插件加载失败与 V8 OOM。
      * 用管道而非文件重定向，避免子进程 stdout 阻塞。
      */
-    private void pumpWebOutput(Process p, File log) {
+    private void pumpWebOutput(Process p, File log, AtomicBoolean v8OomDetected) {
         java.io.FileWriter w = null;
         try {
             w = new java.io.FileWriter(log, true);
@@ -704,6 +920,9 @@ public class HarnessService extends Service {
                     } catch (Exception ignored) {
                         // 单行写失败忽略，继续读
                     }
+                }
+                if (v8OomDetected != null && line.contains("JavaScript heap out of memory")) {
+                    v8OomDetected.set(true);
                 }
                 // 单行导入失败：0.1.x/0.2.x 或 0.3.x inactiveDiagnostic
                 java.util.regex.Matcher m = BROKEN_PLUGIN.matcher(line);
@@ -827,8 +1046,9 @@ public class HarnessService extends Service {
     /** 追加一段摘要到服务日志文件；写日志失败不影响服务启动。 */
     private static void appendServiceLog(File logFile, String tag, String text) {
         try {
+            String ts = LocalDateTime.now().format(LOG_TIME_FMT);
             java.nio.file.Files.write(logFile.toPath(),
-                    ("\n[" + tag + "] " + text + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    ("\n[" + ts + "] [" + tag + "] " + text + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8),
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
         } catch (Exception ignored) {
             // 日志不可写（磁盘满/权限）不该阻断服务启动；覆盖结果本身已经写在
