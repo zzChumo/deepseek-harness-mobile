@@ -5,6 +5,7 @@ import android.content.Context;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -42,11 +43,6 @@ public final class ProotRunner {
 
     public static File prootBin(Context ctx) {
         return new File(baseDir(ctx), "proot");
-    }
-
-    /** proot 动态依赖库（libtalloc.so.2 / libandroid-shmem.so）目录。 */
-    public static File libDir(Context ctx) {
-        return new File(baseDir(ctx), "lib");
     }
 
     /** 设置 proot 进程所需的宿主侧环境变量（chroot 模式无需设置）。 */
@@ -218,10 +214,6 @@ public final class ProotRunner {
     }
 
     /** 以管道方式启动容器进程：调用方持有 stdin/stdout（交互式终端/Web 用），不落日志文件。 */
-    public static Process execPiped(Context ctx, List<String> inner) throws IOException {
-        return execPiped(ctx, inner, null);
-    }
-
     public static Process execPiped(Context ctx, List<String> inner, String pidTag) throws IOException {
         RootDetector.RootEnv env = RootDetector.get();
         if (env.isChroot()) {
@@ -247,14 +239,7 @@ public final class ProotRunner {
 
     /** 终止容器进程：chroot 按 pidfile、Shizuku 按 tag 清理进程树，再销毁 Java 侧句柄。 */
     public static void destroyProcess(Context ctx, Process p, String pidTag) {
-        RootDetector.RootEnv env = RootDetector.get();
-        if (pidTag != null && !pidTag.isEmpty()) {
-            if (env.isChroot()) {
-                ChrootRunner.killByPidFile(ctx, env, pidFile(ctx, pidTag), pidTag);
-            } else if (env.isShizukuProot()) {
-                ShizukuBridge.killByTag(pidTag);
-            }
-        }
+        killStaleChrootProcess(ctx, pidTag);
         if (p != null) {
             p.destroy();
             try {
@@ -397,10 +382,7 @@ public final class ProotRunner {
         if (chroot) {
             int appUid = android.os.Process.myUid();
             String qLaunch = ChrootRunner.shQuote(webLaunch);
-            List<String> inner = new ArrayList<>();
-            inner.add("/bin/sh");
-            inner.add("-c");
-            inner.add(buildChrootUserSyncScript(appUid)
+            String chrootCmd = buildChrootUserSyncScript(appUid)
                     + "if command -v setpriv >/dev/null 2>&1; then "
                     + "  if id dsh >/dev/null 2>&1; then "
                     + "    exec setpriv --reuid=dsh --regid=dsh --init-groups -- "
@@ -412,14 +394,10 @@ public final class ProotRunner {
                     + "      /bin/bash -c " + qLaunch + "; "
                     + "  fi; "
                     + "fi; "
-                    + "exec /bin/bash -c " + qLaunch);
-            return execPiped(ctx, inner, "dsh-web");
+                    + "exec /bin/bash -c " + qLaunch;
+            return execPiped(ctx, Arrays.asList("/bin/sh", "-c", chrootCmd), "dsh-web");
         }
-        List<String> inner = new ArrayList<>();
-        inner.add("/bin/bash");
-        inner.add("-c");
-        inner.add(webLaunch);
-        return execPiped(ctx, inner, "dsh-web");
+        return execPiped(ctx, Arrays.asList("/bin/bash", "-c", webLaunch), "dsh-web");
     }
 
     /**
@@ -463,9 +441,6 @@ public final class ProotRunner {
     public static Process startSshd(Context ctx, int port, File logFile) throws IOException {
         String pw = Prefs.of(ctx).getSshPassword();
         boolean chroot = isChrootMode();
-        List<String> inner = new ArrayList<>();
-        inner.add("/bin/sh");
-        inner.add("-c");
         // 普通用户 dsh（home=/home/dsh）：root 登录 shell 的 PATH 不带 node/npm，
         // 日常操作应用 dsh 用户；/etc/profile.d 给所有登录 shell 补 node 路径。
         // chroot 下需确保 /run/sshd 与 host keys 属主权限，动态将 dsh 的 UID/GID
@@ -487,7 +462,7 @@ public final class ProotRunner {
             profile.append("export UV_USE_IO_URING=\"${UV_USE_IO_URING:-0}\"\n");
         }
         String qProfile = ChrootRunner.shQuote(profile.toString());
-        inner.add("mkdir -p /run/sshd && chown root:root /run/sshd 2>/dev/null || true; "
+        String sshdCmd = "mkdir -p /run/sshd && chown root:root /run/sshd 2>/dev/null || true; "
                 + "chmod 0755 /run/sshd 2>/dev/null || true; "
                 + "ssh-keygen -A >/dev/null 2>&1; "
                 + "chown root:root /etc/ssh/ssh_host_* 2>/dev/null || true; "
@@ -500,7 +475,7 @@ public final class ProotRunner {
                 + " && chmod 0644 /etc/profile.d/dsh-node.sh) 2>/dev/null || true; "
                 + "exec /usr/sbin/sshd -D -e"
                 + " -o ListenAddress=127.0.0.1:" + port
-                + " -o PermitRootLogin=yes -o PasswordAuthentication=yes -o UsePAM=no");
-        return exec(ctx, inner, logFile, "dsh-sshd");
+                + " -o PermitRootLogin=yes -o PasswordAuthentication=yes -o UsePAM=no";
+        return exec(ctx, Arrays.asList("/bin/sh", "-c", sshdCmd), logFile, "dsh-sshd");
     }
 }

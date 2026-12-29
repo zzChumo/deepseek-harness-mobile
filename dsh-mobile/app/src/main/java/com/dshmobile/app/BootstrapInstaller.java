@@ -19,12 +19,19 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -185,34 +192,11 @@ public final class BootstrapInstaller {
         File rootfs = new File(baseDir, "rootfs");
         if (targetVersion.equals(HarnessOverlay.installedHarnessVersion(rootfs))) return true;
         appendLog(logFile, "[harness] 同步 @deepseek-ai/dsh -> " + targetVersion);
-        BootstrapInstaller installer = new BootstrapInstaller(ctx, baseDir, cfg, inShizukuService, new Listener() {
-            @Override
-            public void onStage(String stage, int percent) {
-                appendLog(logFile, "[harness] " + stage);
-            }
-
-            @Override
-            public void onLog(String line) {
-                appendLog(logFile, "[harness] " + line);
-            }
-
-            @Override
-            public void onDone(boolean success, String error) {
-                appendLog(logFile, success ? "[harness] 版本同步完成" : "[harness] 版本同步失败：" + error);
-            }
-        });
+        BootstrapInstaller installer = new BootstrapInstaller(
+                ctx, baseDir, cfg, inShizukuService, logListener(logFile, "harness", true));
         try {
             // 清理上次中断 npm 安装遗留的临时目录（保留现有 dsh 目录，离线失败时不受影响）
-            File scopeDir = new File(rootfs, "opt/node/lib/node_modules/@deepseek-ai");
-            File[] stale = scopeDir.listFiles();
-            if (stale != null) {
-                for (File f : stale) {
-                    if (f.getName().startsWith(".dsh-")) {
-                        if (inShizukuService) deleteRecursively(f);
-                        else ProotRunner.deletePath(ctx, f);
-                    }
-                }
-            }
+            installer.cleanStaleDshDirs(rootfs, false);
             installer.runInContainer(Arrays.asList("/opt/node/bin/npm", "config", "set", "registry",
                     cfg.npmRegistry), 0, 0);
             installer.runInContainer(Arrays.asList("/opt/node/bin/npm", "install", "-g",
@@ -247,21 +231,7 @@ public final class BootstrapInstaller {
         if (NodeRuntime.isSupported(rootfs)) return true;
         appendLog(logFile, "[node] 升级运行时至 Node.js 24.x（要求 >= 24.22.3）");
         BootstrapInstaller installer = new BootstrapInstaller(
-                context, baseDir, cfg, inShizukuService, new Listener() {
-            @Override
-            public void onStage(String stage, int percent) {
-                appendLog(logFile, "[node] " + stage);
-            }
-
-            @Override
-            public void onLog(String line) {
-                appendLog(logFile, "[node] " + line);
-            }
-
-            @Override
-            public void onDone(boolean success, String error) {
-            }
-        });
+                context, baseDir, cfg, inShizukuService, logListener(logFile, "node", false));
         try {
             File downloads = new File(baseDir, "dl");
             if (!downloads.isDirectory() && !downloads.mkdirs()) {
@@ -304,7 +274,7 @@ public final class BootstrapInstaller {
             }
             if (!stagingDir.renameTo(nodeDir)) {
                 Files.move(stagingDir.toPath(), nodeDir.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException | RuntimeException e) {
             deleteNodePath(stagingDir);
@@ -515,17 +485,8 @@ public final class BootstrapInstaller {
                     try {
                         // 上次安装尝试若被系统杀掉（切后台/清理任务），容器里的 apt-get
                         // 会变孤儿继续持有 dpkg 锁，重试永远 "Could not get lock"——先清理
-                        killStaleAptProcesses();
-                        runInContainer(Arrays.asList("/usr/bin/apt-get",
-                                "-o", "DPkg::Lock::Timeout=180", "update"), 74, 78);
-                        checkCancelled();
-                        // 上次若在 dpkg 配置阶段被中断，直接 install 会报
-                        // "dpkg was interrupted"——先修复半配置状态（无可修复时返回 0）
-                        runInContainer(Arrays.asList("/usr/bin/dpkg", "--configure", "-a"), 78, 78);
-                        runInContainer(Arrays.asList("/usr/bin/apt-get",
-                                "-o", "DPkg::Lock::Timeout=180",
-                                "install", "-y", "--no-install-recommends", "python3", "make", "g++",
-                                "ca-certificates", "git"), 78, 82);
+                        runAptInstall(Arrays.asList("python3", "make", "g++", "ca-certificates", "git"),
+                                74, 78, 78, 82);
                         toolchainOk = gxx.isFile();
                     } catch (Exception e) {
                         if (cancelled) throw e;
@@ -557,16 +518,7 @@ public final class BootstrapInstaller {
                 }
                 // 上次安装若被中断（杀进程/磁盘满），会留下半成品目录，
                 // npm 重命名时报 ENOTEMPTY 永远装不上——先清掉再装
-                File scopeDir = new File(rootfs, "opt/node/lib/node_modules/@deepseek-ai");
-                File[] stale = scopeDir.listFiles();
-                if (stale != null) {
-                    for (File f : stale) {
-                        if (f.getName().equals("dsh") || f.getName().startsWith(".dsh-")) {
-                            if (inShizukuService) deleteRecursively(f);
-                            else ProotRunner.deletePath(ctx, f);
-                        }
-                    }
-                }
+                cleanStaleDshDirs(rootfs, true);
                 runInContainer(Arrays.asList("/opt/node/bin/npm", "config", "set", "registry",
                         config.npmRegistry), 83, 85);
                 checkCancelled();
@@ -635,13 +587,7 @@ public final class BootstrapInstaller {
         for (int attempt = 1; attempt <= 2 && !cancelled; attempt++) {
             try {
                 // 与工具链安装同理：先清残留 apt 进程与 dpkg 半配置状态
-                killStaleAptProcesses();
-                runInContainer(Arrays.asList("/usr/bin/apt-get",
-                        "-o", "DPkg::Lock::Timeout=180", "update"), 97, 97);
-                runInContainer(Arrays.asList("/usr/bin/dpkg", "--configure", "-a"), 97, 97);
-                runInContainer(Arrays.asList("/usr/bin/apt-get",
-                        "-o", "DPkg::Lock::Timeout=180",
-                        "install", "-y", "--no-install-recommends", "openssh-server"), 97, 99);
+                runAptInstall(Arrays.asList("openssh-server"), 97, 97, 97, 99);
                 return;
             } catch (Exception e) {
                 if (cancelled) throw e;
@@ -669,21 +615,7 @@ public final class BootstrapInstaller {
         File rootfs = new File(baseDir, "rootfs");
         if (new File(rootfs, "usr/sbin/sshd").isFile()) return;
         BootstrapInstaller installer = new BootstrapInstaller(
-                ctx, baseDir, cfg, inShizukuService, new Listener() {
-            @Override
-            public void onStage(String stage, int percent) {
-                appendLog(logFile, "[ssh] " + stage);
-            }
-
-            @Override
-            public void onLog(String line) {
-                appendLog(logFile, "[ssh] " + line);
-            }
-
-            @Override
-            public void onDone(boolean success, String error) {
-            }
-        });
+                ctx, baseDir, cfg, inShizukuService, logListener(logFile, "ssh", false));
         try {
             installer.ensureSshServer(rootfs);
             appendLog(logFile, "[ssh] openssh-server 安装完成");
@@ -692,15 +624,68 @@ public final class BootstrapInstaller {
         }
     }
 
+    /** 清理残留的 @deepseek-ai 临时目录（及可选的已安装 dsh 目录），避免 npm 重命名报 ENOTEMPTY。 */
+    private void cleanStaleDshDirs(File rootfs, boolean includeInstalledDir) {
+        File scopeDir = new File(rootfs, "opt/node/lib/node_modules/@deepseek-ai");
+        File[] stale = scopeDir.listFiles();
+        if (stale == null) return;
+        for (File f : stale) {
+            String name = f.getName();
+            if (name.startsWith(".dsh-") || (includeInstalledDir && name.equals("dsh"))) {
+                deleteNodePath(f);
+            }
+        }
+    }
+
+    /** 执行标准容器内 apt-get 更新、dpkg 修复与安装包流程。 */
+    private void runAptInstall(List<String> packages, int updateStart, int updateEnd,
+                               int installStart, int installEnd) throws IOException, InterruptedException {
+        killStaleAptProcesses();
+        runInContainer(Arrays.asList("/usr/bin/apt-get",
+                "-o", "DPkg::Lock::Timeout=180", "update"), updateStart, updateEnd);
+        checkCancelled();
+        // 上次若在 dpkg 配置阶段被中断，直接 install 会报 "dpkg was interrupted"——先修复半配置状态
+        runInContainer(Arrays.asList("/usr/bin/dpkg", "--configure", "-a"), installStart, installStart);
+        List<String> installCmd = new ArrayList<>(6 + packages.size());
+        installCmd.add("/usr/bin/apt-get");
+        installCmd.add("-o");
+        installCmd.add("DPkg::Lock::Timeout=180");
+        installCmd.add("install");
+        installCmd.add("-y");
+        installCmd.add("--no-install-recommends");
+        installCmd.addAll(packages);
+        runInContainer(installCmd, installStart, installEnd);
+    }
+
+    private static Listener logListener(File logFile, String tag, boolean logCompletion) {
+        String prefix = "[" + tag + "] ";
+        return new Listener() {
+            @Override
+            public void onStage(String stage, int percent) {
+                appendLog(logFile, prefix + stage);
+            }
+
+            @Override
+            public void onLog(String line) {
+                appendLog(logFile, prefix + line);
+            }
+
+            @Override
+            public void onDone(boolean success, String error) {
+                if (logCompletion) {
+                    appendLog(logFile, prefix + (success ? "版本同步完成" : "版本同步失败：" + error));
+                }
+            }
+        };
+    }
+
     static void appendLogLine(File f, String line) {
         appendLog(f, line);
     }
 
     private static void appendLog(File f, String line) {
-        try {
-            java.io.FileOutputStream out = new java.io.FileOutputStream(f, true);
-            out.write((line + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            out.close();
+        try (FileOutputStream out = new FileOutputStream(f, true)) {
+            out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignored) {
             // 日志写不进就算了，不影响主流程
         }
@@ -1208,8 +1193,8 @@ public final class BootstrapInstaller {
     /** 从 deb 流式提取其中的 .so 库到 libDir（符号链接从磁盘复制为实体文件，零内存缓存）。 */
     private void extractLibsFromDeb(File deb, File libDir) throws IOException {
         byte[] buf = new byte[IO_BUFFER_SIZE];
-        java.util.Set<String> extracted = new java.util.LinkedHashSet<>();
-        java.util.Map<String, String> symlinks = new java.util.HashMap<>();
+        Set<String> extracted = new LinkedHashSet<>();
+        Map<String, String> symlinks = new HashMap<>();
         try (ArArchiveInputStream ar = new ArArchiveInputStream(
                 new BufferedInputStream(new FileInputStream(deb)));
              TarArchiveInputStream tar = openDebDataTar(ar)) {
@@ -1231,7 +1216,7 @@ public final class BootstrapInstaller {
             throw new IOException("deb 中未找到 .so 库");
         }
         // 符号链接（如 libtalloc.so.2 -> libtalloc.so.2.4.3）复制为实体文件
-        for (java.util.Map.Entry<String, String> en : symlinks.entrySet()) {
+        for (Map.Entry<String, String> en : symlinks.entrySet()) {
             String linkName = en.getKey();
             File target = new File(libDir, en.getValue());
             if (target.isFile() && !extracted.contains(linkName)) {
@@ -1257,7 +1242,7 @@ public final class BootstrapInstaller {
      * 16KB 页内核（部分 Android 15/16 设备）上 exec。读不出返回 -1。
      */
     static long elfMaxAlign(File f) {
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             byte[] ident = new byte[6];
             raf.readFully(ident);
             if (ident[0] != 0x7F || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F'
@@ -1278,7 +1263,7 @@ public final class BootstrapInstaller {
         }
     }
 
-    private static long readLeLong(java.io.RandomAccessFile raf, long off) throws IOException {
+    private static long readLeLong(RandomAccessFile raf, long off) throws IOException {
         raf.seek(off);
         long v = 0;
         for (int i = 0; i < 8; i++) {
@@ -1287,7 +1272,7 @@ public final class BootstrapInstaller {
         return v;
     }
 
-    private static int readLeShort(java.io.RandomAccessFile raf, long off) throws IOException {
+    private static int readLeShort(RandomAccessFile raf, long off) throws IOException {
         raf.seek(off);
         return (raf.read() & 0xFF) | ((raf.read() & 0xFF) << 8);
     }

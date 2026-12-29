@@ -6,10 +6,7 @@ import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.color.DynamicColors;
-import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
-import com.google.android.material.textfield.TextInputEditText;
-import com.google.android.material.textfield.TextInputLayout;
 
 import android.content.ClipData;
 import android.content.Intent;
@@ -21,7 +18,6 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.text.TextUtils;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -144,21 +140,19 @@ public class FileManagerActivity extends AppCompatActivity {
     }
 
     private void resolveColors() {
-        colorPrimary = MaterialColors.getColor(
+        colorPrimary = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorPrimary, Ui.PRIMARY);
-        colorSurface = MaterialColors.getColor(
+        colorSurface = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurface, Ui.bg(this));
-        colorSurfaceContainerHighest = MaterialColors.getColor(
+        colorSurfaceContainerHighest = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurfaceContainerHighest, colorSurface);
-        colorOnSurface = MaterialColors.getColor(
+        colorOnSurface = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurface, Ui.text(this));
-        colorOnSurfaceVariant = MaterialColors.getColor(
+        colorOnSurfaceVariant = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurfaceVariant, Ui.textSecondary(this));
-        colorOutlineVariant = MaterialColors.getColor(
+        colorOutlineVariant = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOutlineVariant, Ui.border(this));
-        TypedValue out = new TypedValue();
-        getTheme().resolveAttribute(android.R.attr.selectableItemBackground, out, true);
-        selectableBgResId = out.resourceId;
+        selectableBgResId = Ui.selectableItemBackground(this);
     }
 
     private void buildUi() {
@@ -168,10 +162,7 @@ public class FileManagerActivity extends AppCompatActivity {
         root.setBackgroundColor(colorSurface);
         Ui.applySystemBarInsets(root);
 
-        MaterialToolbar toolbar = new MaterialToolbar(this);
-        toolbar.setTitle("容器文件管理");
-        toolbar.setTitleTextColor(colorOnSurface);
-        toolbar.setBackgroundColor(colorSurface);
+        MaterialToolbar toolbar = Ui.toolbar(this, "容器文件管理", colorOnSurface, colorSurface);
         root.addView(toolbar, Ui.matchWrap());
 
         pathView = new TextView(this);
@@ -183,12 +174,7 @@ public class FileManagerActivity extends AppCompatActivity {
         root.addView(pathView, Ui.matchWrap());
 
         // 文件列表：Filled Card 容器，与设置页卡片一致
-        MaterialCardView card = new MaterialCardView(
-                this, null, com.google.android.material.R.attr.materialCardViewFilledStyle);
-        card.setRadius(dp16);
-        card.setCardElevation(0f);
-        card.setStrokeWidth(0);
-        card.setCardBackgroundColor(colorSurfaceContainerHighest);
+        MaterialCardView card = Ui.filledCard(this, colorSurfaceContainerHighest, dp16);
 
         adapter = new EntryAdapter();
         ListView listView = new ListView(this);
@@ -454,41 +440,51 @@ public class FileManagerActivity extends AppCompatActivity {
         if (!shizukuMode) {
             try {
                 copyFile(new File(entry.path), dest);
-                Toast.makeText(this, "已导出至 " + dest.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                notifyExportResult(dest, null);
             } catch (IOException e) {
-                Toast.makeText(this, "导出失败：" + e.getMessage()
-                        + "\n请在设置中授予「所有文件访问权限」后重试", Toast.LENGTH_LONG).show();
+                notifyExportResult(dest, e.getMessage());
             }
             return;
         }
         ioExecutor.execute(() -> {
+            String err = null;
             try {
                 ShizukuBridge.copyToFile(entry.path, dest);
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        Toast.makeText(this, "已导出至 " + dest.getAbsolutePath(), Toast.LENGTH_LONG).show();
-                    }
-                });
             } catch (IOException e) {
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        Toast.makeText(this, "导出失败：" + e.getMessage()
-                                + "\n请在设置中授予「所有文件访问权限」后重试", Toast.LENGTH_LONG).show();
-                    }
-                });
+                err = e.getMessage();
             }
+            final String finalErr = err;
+            runIfActive(() -> notifyExportResult(dest, finalErr));
         });
     }
 
-    private static File uniqueName(File dir, String name) {
-        File f = new File(dir, name);
-        if (!f.exists()) return f;
+    private void notifyExportResult(File dest, String error) {
+        String msg = error == null
+                ? "已导出至 " + dest.getAbsolutePath()
+                : "导出失败：" + error + "\n请在设置中授予「所有文件访问权限」后重试";
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+    }
+
+    private interface NameExistsCheck {
+        boolean exists(String candidate) throws IOException;
+    }
+
+    private static String resolveUniqueName(String name, NameExistsCheck check) throws IOException {
+        if (!check.exists(name)) return name;
         int dot = name.lastIndexOf('.');
         String base = dot > 0 ? name.substring(0, dot) : name;
         String ext = dot > 0 ? name.substring(dot) : "";
         for (int i = 1; ; i++) {
-            f = new File(dir, base + "(" + i + ")" + ext);
-            if (!f.exists()) return f;
+            String candidate = base + "(" + i + ")" + ext;
+            if (!check.exists(candidate)) return candidate;
+        }
+    }
+
+    private static File uniqueName(File dir, String name) {
+        try {
+            return new File(dir, resolveUniqueName(name, c -> new File(dir, c).exists()));
+        } catch (IOException e) {
+            return new File(dir, name);
         }
     }
 
@@ -541,9 +537,7 @@ public class FileManagerActivity extends AppCompatActivity {
                     fail++;
                 }
             }
-            refresh();
-            Toast.makeText(this, "导入完成：成功 " + ok + " 项" + (fail > 0 ? "，失败 " + fail + " 项" : ""),
-                    Toast.LENGTH_SHORT).show();
+            finishImport(ok, fail);
             return;
         }
         ioExecutor.execute(() -> {
@@ -560,24 +554,18 @@ public class FileManagerActivity extends AppCompatActivity {
             }
             final int fOk = ok;
             final int fFail = fail;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                refresh();
-                Toast.makeText(this, "导入完成：成功 " + fOk + " 项" + (fFail > 0 ? "，失败 " + fFail + " 项" : ""),
-                        Toast.LENGTH_SHORT).show();
-            });
+            runIfActive(() -> finishImport(fOk, fFail));
         });
     }
 
+    private void finishImport(int ok, int fail) {
+        refresh();
+        Toast.makeText(this, "导入完成：成功 " + ok + " 项" + (fail > 0 ? "，失败 " + fail + " 项" : ""),
+                Toast.LENGTH_SHORT).show();
+    }
+
     private String uniqueRemoteName(String dirPath, String name) throws IOException {
-        if (ShizukuBridge.statPath(dirPath + "/" + name) == 0) return name;
-        int dot = name.lastIndexOf('.');
-        String base = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
-        for (int i = 1; ; i++) {
-            String candidate = base + "(" + i + ")" + ext;
-            if (ShizukuBridge.statPath(dirPath + "/" + candidate) == 0) return candidate;
-        }
+        return resolveUniqueName(name, c -> ShizukuBridge.statPath(dirPath + "/" + c) != 0);
     }
 
     private void importUri(Uri uri, String dirPath) throws IOException {
@@ -604,29 +592,17 @@ public class FileManagerActivity extends AppCompatActivity {
     }
 
     private void mkdirDialog() {
-        TextInputLayout til = new TextInputLayout(
-                this, null, com.google.android.material.R.attr.textInputFilledStyle);
-        til.setHint("目录名称");
-        TextInputEditText et = new TextInputEditText(til.getContext());
-        et.setSingleLine(true);
-        til.addView(et, Ui.matchWrap());
-        FrameLayout box = new FrameLayout(this);
-        int h = Ui.dp(this, 24);
-        box.setPadding(h, Ui.dp(this, 8), h, 0);
-        box.addView(til, Ui.matchWrap());
+        Ui.DialogInput input = Ui.dialogInput(this, "目录名称");
         new MaterialAlertDialogBuilder(this)
                 .setTitle("新建目录")
-                .setView(box)
+                .setView(input.container)
                 .setPositiveButton("创建", (d, w) -> {
-                    CharSequence text = et.getText();
+                    CharSequence text = input.editText.getText();
                     String name = (text == null ? "" : text.toString()).trim().replace("/", "");
                     if (name.isEmpty()) return;
                     if (!shizukuMode) {
                         File f = new File(currentPath, name);
-                        if (f.exists() || !f.mkdirs()) {
-                            Toast.makeText(this, "目录创建失败（目标已存在或权限不足）", Toast.LENGTH_SHORT).show();
-                        }
-                        refresh();
+                        finishMkdir(!f.exists() && f.mkdirs());
                         return;
                     }
                     final String dirTarget = currentPath + "/" + name;
@@ -639,16 +615,25 @@ public class FileManagerActivity extends AppCompatActivity {
                             created = false;
                         }
                         final boolean ok = created;
-                        runOnUiThread(() -> {
-                            if (isFinishing() || isDestroyed()) return;
-                            if (!ok) {
-                                Toast.makeText(this, "目录创建失败（目标已存在或权限不足）", Toast.LENGTH_SHORT).show();
-                            }
-                            refresh();
-                        });
+                        runIfActive(() -> finishMkdir(ok));
                     });
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private void finishMkdir(boolean ok) {
+        if (!ok) {
+            Toast.makeText(this, "目录创建失败（目标已存在或权限不足）", Toast.LENGTH_SHORT).show();
+        }
+        refresh();
+    }
+
+    private void runIfActive(Runnable action) {
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                action.run();
+            }
+        });
     }
 }

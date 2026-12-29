@@ -10,9 +10,9 @@ import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.divider.MaterialDivider;
 import com.google.android.material.materialswitch.MaterialSwitch;
-import com.google.android.material.textfield.TextInputEditText;
-import com.google.android.material.textfield.TextInputLayout;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -20,14 +20,13 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -38,6 +37,8 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 /** 设置：SD 映射、端口、镜像、日志、服务控制、重置。标准 Material 3 + Material You 动态取色。 */
 public class SettingsActivity extends AppCompatActivity {
@@ -62,14 +63,7 @@ public class SettingsActivity extends AppCompatActivity {
 
     private final Runnable shizukuPermCallback = () -> {
         if (list == null || isFinishing() || isDestroyed()) return;
-        new Thread(() -> {
-            RootDetector.RootEnv fresh = RootDetector.detectFresh();
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                toast(fresh.summary() + (HarnessService.isRunning() ? "（重启服务后生效）" : ""));
-                refresh();
-            });
-        }, "dsh-shizuku-refresh").start();
+        reprobeRuntimeAsync("dsh-shizuku-refresh");
     };
 
     private final Runnable serviceStateListener = () -> {
@@ -90,25 +84,23 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void resolveColors() {
-        colorPrimary = MaterialColors.getColor(
+        colorPrimary = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorPrimary, Ui.PRIMARY);
-        colorSurface = MaterialColors.getColor(
+        colorSurface = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurface, Ui.bg(this));
-        colorSurfaceContainerHighest = MaterialColors.getColor(
+        colorSurfaceContainerHighest = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurfaceContainerHighest, colorSurface);
-        colorOnSurface = MaterialColors.getColor(
+        colorOnSurface = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurface, Ui.text(this));
-        colorOnSurfaceVariant = MaterialColors.getColor(
+        colorOnSurfaceVariant = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurfaceVariant, Ui.textSecondary(this));
-        colorOutlineVariant = MaterialColors.getColor(
+        colorOutlineVariant = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOutlineVariant, Ui.border(this));
-        colorError = MaterialColors.getColor(
+        colorError = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorError, Color.parseColor("#B3261E"));
-        colorOnError = MaterialColors.getColor(
+        colorOnError = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnError, Color.WHITE);
-        TypedValue out = new TypedValue();
-        getTheme().resolveAttribute(android.R.attr.selectableItemBackground, out, true);
-        selectableBgResId = out.resourceId;
+        selectableBgResId = Ui.selectableItemBackground(this);
     }
 
     @Override
@@ -132,10 +124,7 @@ public class SettingsActivity extends AppCompatActivity {
         root.setBackgroundColor(colorSurface);
         Ui.applySystemBarInsets(root);
 
-        MaterialToolbar toolbar = new MaterialToolbar(this);
-        toolbar.setTitle("设置");
-        toolbar.setTitleTextColor(colorOnSurface);
-        toolbar.setBackgroundColor(colorSurface);
+        MaterialToolbar toolbar = Ui.toolbar(this, "设置", colorOnSurface, colorSurface);
         root.addView(toolbar, Ui.matchWrap());
 
         ScrollView scroll = new ScrollView(this);
@@ -154,7 +143,15 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void fillRows() {
-        // ---- 存储挂载 ----
+        addStorageSection();
+        addServiceSection();
+        addSshSection();
+        addBackgroundSection();
+        addMirrorSection();
+        addToolsSection();
+    }
+
+    private void addStorageSection() {
         addHeader("存储挂载");
         LinearLayout sdCard = addCard();
         boolean allFiles = Environment.isExternalStorageManager();
@@ -162,21 +159,17 @@ public class SettingsActivity extends AppCompatActivity {
                 allFiles ? "已授权" : "未授权（前往系统设置授予）",
                 v -> {
                     if (!Environment.isExternalStorageManager()) {
-                        try {
-                            Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-                            i.setData(Uri.parse("package:" + getPackageName()));
-                            startActivity(i);
-                        } catch (Exception e) {
-                            startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-                        }
+                        openPackageSettings(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION,
+                                null);
                     }
                 });
-        sdCard.addView(makeDivider());
         addRow(sdCard, "外部存储挂载点（/mnt/sd）", sdDisplay(), v -> pickSdDir());
-        sdCard.addView(makeDivider());
         addRow(sdCard, "共享目录（/mnt/shared）", "/sdcard/dsh-shared -> /mnt/shared", null);
+    }
 
-        // ---- 容器服务 ----
+    private void addServiceSection() {
         addHeader("容器服务");
         LinearLayout svcCard = addCard();
         addRow(svcCard, "Web 监听端口", String.valueOf(prefs.getPort()),
@@ -184,7 +177,6 @@ public class SettingsActivity extends AppCompatActivity {
                     prefs.setPort(p);
                     toast("配置已保存，重启服务后生效");
                 }));
-        svcCard.addView(makeDivider());
         statusValueView = addRow(svcCard, "运行状态", "", v -> {
             toast("正在检测服务状态…");
             HarnessService.refreshStatusAsync(this, () -> {
@@ -194,7 +186,6 @@ public class SettingsActivity extends AppCompatActivity {
                 toast("当前状态：" + (st.detail.isEmpty() ? "已停止" : st.detail));
             });
         });
-        svcCard.addView(makeDivider());
         RootDetector.RootEnv rootEnv = RootDetector.getCached();
         if (rootEnv == null) {
             new Thread(() -> {
@@ -213,15 +204,7 @@ public class SettingsActivity extends AppCompatActivity {
                         return;
                     }
                     toast("正在重新探测运行时环境…");
-                    new Thread(() -> {
-                        RootDetector.RootEnv fresh = RootDetector.detectFresh();
-                        runOnUiThread(() -> {
-                            if (isFinishing() || isDestroyed()) return;
-                            toast(fresh.summary()
-                                    + (HarnessService.isRunning() ? "（重启服务后生效）" : ""));
-                            refresh();
-                        });
-                    }, "dsh-root-reprobe").start();
+                    reprobeRuntimeAsync("dsh-root-reprobe");
                 });
 
         LinearLayout btnRow = new LinearLayout(this);
@@ -249,63 +232,52 @@ public class SettingsActivity extends AppCompatActivity {
         brlp.topMargin = Ui.dp(this, 12);
         list.addView(btnRow, brlp);
         updateServiceStatusUi();
+    }
 
-        // ---- SSH 服务 ----
+    private void addSshSection() {
         addHeader("SSH 服务");
         LinearLayout sshCard = addCard();
+        int sshPort = prefs.getSshPort();
         addRow(sshCard, "连接命令",
-                "本地：ssh dsh@127.0.0.1 -p " + prefs.getSshPort()
+                "本地：ssh dsh@127.0.0.1 -p " + sshPort
                         + "（支持 dsh / root）\nADB 转发：adb forward tcp:"
-                        + prefs.getSshPort() + " tcp:" + prefs.getSshPort(),
+                        + sshPort + " tcp:" + sshPort,
                 null);
-        sshCard.addView(makeDivider());
         addRow(sshCard, "登录凭据", "dsh / " + prefs.getSshPassword() + "（点击复制密码）", v -> {
-            android.content.ClipboardManager cm =
-                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("ssh", prefs.getSshPassword()));
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("ssh", prefs.getSshPassword()));
             toast("已复制至剪贴板");
         });
-        sshCard.addView(makeDivider());
-        addRow(sshCard, "监听端口", "127.0.0.1:" + prefs.getSshPort(),
-                v -> promptPort("SSH 监听端口", prefs.getSshPort(), p -> {
+        addRow(sshCard, "监听端口", "127.0.0.1:" + sshPort,
+                v -> promptPort("SSH 监听端口", sshPort, p -> {
                     prefs.setSshPort(p);
                     toast("配置已保存，重启服务后生效");
                 }));
+    }
 
-        // ---- 后台运行 ----
+    private void addBackgroundSection() {
         addHeader("后台运行（启动时需关闭VPN以防线程阻塞）");
         LinearLayout keepCard = addCard();
-        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
         addRow(keepCard, "电池优化豁免",
                 ignoring ? "已启用" : "未启用（请求系统豁免）",
                 v -> {
-                    android.os.PowerManager p = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                    PowerManager p = (PowerManager) getSystemService(POWER_SERVICE);
                     if (p != null && !p.isIgnoringBatteryOptimizations(getPackageName())) {
-                        try {
-                            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                            i.setData(Uri.parse("package:" + getPackageName()));
-                            startActivity(i);
-                        } catch (Exception e) {
-                            toast("无法打开电池优化设置");
-                        }
+                        openPackageSettings(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                null,
+                                "无法打开电池优化设置");
                     }
                 });
-        keepCard.addView(makeDivider());
         addRow(keepCard, "应用后台策略",
                 "前往系统应用详情配置自启动与后台活动权限",
-                v -> {
-                    try {
-                        Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-                        i.setData(Uri.parse("package:" + getPackageName()));
-                        startActivity(i);
-                    } catch (Exception e) {
-                        toast("无法打开应用详情");
-                    }
-                });
-        keepCard.addView(makeDivider());
+                v -> openPackageSettings(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        null,
+                        "无法打开应用详情"));
         addRow(keepCard, "V8 老生代堆上限", v8HeapDisplay(), v -> promptV8HeapLimit());
-        keepCard.addView(makeDivider());
         addSwitchRow(keepCard, "HTTP 探活 Watchdog",
                 "稳态期每 30 秒探测端口，连续 3 次无响应时自动重启服务",
                 prefs.isWebWatchdogEnabled(),
@@ -313,8 +285,9 @@ public class SettingsActivity extends AppCompatActivity {
                     prefs.setWebWatchdogEnabled(enabled);
                     toast(enabled ? "已开启 Watchdog 稳态探活" : "已关闭 Watchdog 稳态探活");
                 });
+    }
 
-        // ---- 软件源 ----
+    private void addMirrorSection() {
         addHeader("软件源（重新初始化时生效）");
         LinearLayout mirrorCard = addCard();
         addRow(mirrorCard, "Ubuntu rootfs URL", prefs.getRootfsUrl(),
@@ -322,33 +295,24 @@ public class SettingsActivity extends AppCompatActivity {
                     prefs.setRootfsUrl(t.trim());
                     refresh();
                 }));
-        mirrorCard.addView(makeDivider());
         addRow(mirrorCard, "Node.js 镜像源", prefs.getNodeMirror(),
                 v -> editText("Node.js 镜像源", prefs.getNodeMirror(), t -> {
                     prefs.setNodeMirror(t.trim());
                     refresh();
                 }));
-        mirrorCard.addView(makeDivider());
         addRow(mirrorCard, "NPM Registry", prefs.getNpmRegistry(),
                 v -> editText("NPM Registry", prefs.getNpmRegistry(), t -> {
                     prefs.setNpmRegistry(t.trim());
                     refresh();
                 }));
+    }
 
-        // ---- 工具与维护 ----
+    private void addToolsSection() {
         addHeader("工具与维护");
-        MaterialButton fmBtn = filledButton("容器文件管理");
-        fmBtn.setOnClickListener(v -> startActivity(new Intent(this, FileManagerActivity.class)));
-        list.addView(fmBtn, btnLp());
-        MaterialButton termBtn = filledButton("容器终端");
-        termBtn.setOnClickListener(v -> startActivity(new Intent(this, TerminalActivity.class)));
-        list.addView(termBtn, btnLp());
-        MaterialButton logBtn = filledButton("服务日志（dsh-web.log）");
-        logBtn.setOnClickListener(v -> showLog("dsh-web.log"));
-        list.addView(logBtn, btnLp());
-        MaterialButton installLogBtn = filledButton("初始化日志（install.log）");
-        installLogBtn.setOnClickListener(v -> showLog("install.log"));
-        list.addView(installLogBtn, btnLp());
+        addToolButton("容器文件管理", v -> startActivity(new Intent(this, FileManagerActivity.class)));
+        addToolButton("容器终端", v -> startActivity(new Intent(this, TerminalActivity.class)));
+        addToolButton("服务日志（dsh-web.log）", v -> showLog("dsh-web.log"));
+        addToolButton("初始化日志（install.log）", v -> showLog("install.log"));
 
         MaterialButton resetBtn = new MaterialButton(this);
         resetBtn.setText("重置容器");
@@ -373,6 +337,38 @@ public class SettingsActivity extends AppCompatActivity {
                 .setNegativeButton("取消", null)
                 .show());
         list.addView(resetBtn, btnLp());
+    }
+
+    private void reprobeRuntimeAsync(String threadName) {
+        new Thread(() -> {
+            RootDetector.RootEnv fresh = RootDetector.detectFresh();
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                toast(fresh.summary() + (HarnessService.isRunning() ? "（重启服务后生效）" : ""));
+                refresh();
+            });
+        }, threadName).start();
+    }
+
+    private void openPackageSettings(String action, String fallbackAction, String errorMsg) {
+        try {
+            Intent i = new Intent(action);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            if (fallbackAction != null) {
+                startActivity(new Intent(fallbackAction));
+            } else if (errorMsg != null) {
+                toast(errorMsg);
+            }
+        }
+    }
+
+    private void addToolButton(String text, View.OnClickListener click) {
+        MaterialButton btn = new MaterialButton(this);
+        btn.setText(text);
+        btn.setOnClickListener(click);
+        list.addView(btn, btnLp());
     }
 
     private String sdDisplay() {
@@ -404,35 +400,25 @@ public class SettingsActivity extends AppCompatActivity {
         int defMb = Prefs.computeDefaultNodeMaxOldSpaceMb(this);
         long totalRamMb = Prefs.readTotalPhysicalRamMb(this);
 
-        TextInputLayout til = new TextInputLayout(
-                this, null, com.google.android.material.R.attr.textInputFilledStyle);
-        til.setHint("V8 老生代堆上限（MB）");
-        til.setSuffixText("MB");
-        til.setPlaceholderText(String.valueOf(defMb));
+        Ui.DialogInput input = Ui.dialogInput(this, "V8 老生代堆上限（MB）");
+        input.layout.setSuffixText("MB");
+        input.layout.setPlaceholderText(String.valueOf(defMb));
         String ramInfo = totalRamMb > 0L
                 ? "物理内存 " + totalRamMb + " MB × " + Prefs.DEFAULT_NODE_HEAP_RAM_PERCENT + "% = " + defMb + " MB"
                 : "当前自动值 " + defMb + " MB";
-        til.setHelperText("留空或恢复自动：" + ramInfo + "（下限 "
+        input.layout.setHelperText("留空或恢复自动：" + ramInfo + "（下限 "
                 + Prefs.MIN_NODE_MAX_OLD_SPACE_MB + " MB），优先级高于容器环境变量");
 
-        TextInputEditText et = new TextInputEditText(til.getContext());
-        et.setInputType(InputType.TYPE_CLASS_NUMBER);
-        et.setSingleLine(true);
+        input.editText.setInputType(InputType.TYPE_CLASS_NUMBER);
         if (custom > 0) {
-            et.setText(String.valueOf(custom));
+            input.editText.setText(String.valueOf(custom));
         }
-        til.addView(et, Ui.matchWrap());
-
-        FrameLayout box = new FrameLayout(this);
-        int h = Ui.dp(this, 24);
-        box.setPadding(h, Ui.dp(this, 8), h, 0);
-        box.addView(til, Ui.matchWrap());
 
         new MaterialAlertDialogBuilder(this)
                 .setTitle("V8 老生代堆上限")
-                .setView(box)
+                .setView(input.container)
                 .setPositiveButton("保存", (d, w) -> {
-                    CharSequence raw = et.getText();
+                    CharSequence raw = input.editText.getText();
                     String s = raw == null ? "" : raw.toString().trim();
                     if (s.isEmpty()) {
                         prefs.setNodeMaxOldSpaceMb(0);
@@ -618,7 +604,7 @@ public class SettingsActivity extends AppCompatActivity {
         }
     }
 
-    private void promptPort(String title, int current, OnPort cb) {
+    private void promptPort(String title, int current, IntConsumer cb) {
         editText(title, String.valueOf(current), t -> {
             try {
                 int p = Integer.parseInt(t.trim());
@@ -633,37 +619,19 @@ public class SettingsActivity extends AppCompatActivity {
         });
     }
 
-    private interface OnPort {
-        void accept(int port);
-    }
-
-    private void editText(String title, String current, OnText cb) {
-        TextInputLayout til = new TextInputLayout(
-                this, null, com.google.android.material.R.attr.textInputFilledStyle);
-        til.setHint(title);
-        TextInputEditText et = new TextInputEditText(til.getContext());
-        et.setText(current);
-        et.setSingleLine(true);
-        til.addView(et, Ui.matchWrap());
-
-        FrameLayout box = new FrameLayout(this);
-        int h = Ui.dp(this, 24);
-        box.setPadding(h, Ui.dp(this, 8), h, 0);
-        box.addView(til, Ui.matchWrap());
+    private void editText(String title, String current, Consumer<String> cb) {
+        Ui.DialogInput input = Ui.dialogInput(this, title);
+        input.editText.setText(current);
 
         new MaterialAlertDialogBuilder(this)
                 .setTitle(title)
-                .setView(box)
+                .setView(input.container)
                 .setPositiveButton("保存", (d, w) -> {
-                    CharSequence text = et.getText();
+                    CharSequence text = input.editText.getText();
                     cb.accept(text == null ? "" : text.toString());
                 })
                 .setNegativeButton("取消", null)
                 .show();
-    }
-
-    private interface OnText {
-        void accept(String t);
     }
 
     private void addHeader(String text) {
@@ -678,12 +646,7 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private LinearLayout addCard() {
-        MaterialCardView card = new MaterialCardView(
-                this, null, com.google.android.material.R.attr.materialCardViewFilledStyle);
-        card.setRadius(Ui.dp(this, 16));
-        card.setCardElevation(0f);
-        card.setStrokeWidth(0);
-        card.setCardBackgroundColor(colorSurfaceContainerHighest);
+        MaterialCardView card = Ui.filledCard(this, colorSurfaceContainerHighest, Ui.dp(this, 16));
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
         card.addView(inner, Ui.matchWrap());
@@ -702,78 +665,35 @@ public class SettingsActivity extends AppCompatActivity {
     private void updateServiceStatusUi() {
         if (statusValueView == null || toggleBtn == null || restartBtn == null) return;
         HarnessService.Status st = HarnessService.getStatus();
-        String text = st.detail.isEmpty() ? "已停止" : st.detail;
-        statusValueView.setText(text);
-        switch (st.state) {
-            case RUNNING:
-                statusValueView.setTextColor(colorPrimary);
-                toggleBtn.setText("停止服务");
-                toggleBtn.setEnabled(true);
-                restartBtn.setEnabled(true);
-                break;
-            case STARTING:
-                statusValueView.setTextColor(colorOnSurfaceVariant);
-                toggleBtn.setText("停止服务");
-                toggleBtn.setEnabled(true);
-                restartBtn.setEnabled(true);
-                break;
-            case STOPPING:
-                statusValueView.setTextColor(colorOnSurfaceVariant);
-                toggleBtn.setText("正在停止…");
-                toggleBtn.setEnabled(false);
-                restartBtn.setEnabled(false);
-                break;
-            case FAILED:
-                statusValueView.setTextColor(colorError);
-                toggleBtn.setText("启动服务");
-                toggleBtn.setEnabled(true);
-                restartBtn.setEnabled(true);
-                break;
-            case STOPPED:
-            default:
-                statusValueView.setTextColor(colorOnSurfaceVariant);
-                toggleBtn.setText("启动服务");
-                toggleBtn.setEnabled(true);
-                restartBtn.setEnabled(true);
-                break;
-        }
+        statusValueView.setText(st.detail.isEmpty() ? "已停止" : st.detail);
+        int statusColor = st.state == HarnessService.State.RUNNING ? colorPrimary
+                : st.state == HarnessService.State.FAILED ? colorError
+                : colorOnSurfaceVariant;
+        statusValueView.setTextColor(statusColor);
+        boolean stopping = st.state == HarnessService.State.STOPPING;
+        boolean active = st.state == HarnessService.State.RUNNING
+                || st.state == HarnessService.State.STARTING;
+        toggleBtn.setText(stopping ? "正在停止…" : (active ? "停止服务" : "启动服务"));
+        toggleBtn.setEnabled(!stopping);
+        restartBtn.setEnabled(!stopping);
     }
 
     private TextView addRow(LinearLayout parent, String title, String subtitle, View.OnClickListener click) {
+        if (parent.getChildCount() > 0) parent.addView(makeDivider());
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
         row.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
-        t.setTextColor(colorOnSurface);
-        row.addView(t);
-        TextView subView = null;
-        if (subtitle != null) {
-            subView = new TextView(this);
-            subView.setText(subtitle);
-            subView.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
-            subView.setTextColor(colorOnSurfaceVariant);
-            LinearLayout.LayoutParams slp = Ui.matchWrap();
-            slp.topMargin = Ui.dp(this, 2);
-            row.addView(subView, slp);
-        }
+        TextView subView = addRowTexts(row, title, subtitle);
         if (click != null) {
-            row.setClickable(true);
-            row.setFocusable(true);
-            row.setBackgroundResource(selectableBgResId);
-            row.setOnClickListener(click);
+            makeRowClickable(row, click);
         }
         parent.addView(row, Ui.matchWrap());
         return subView;
     }
 
-    private interface SwitchToggleListener {
-        void onToggled(boolean checked);
-    }
-
     private void addSwitchRow(LinearLayout parent, String title, String subtitle,
-                              boolean checked, SwitchToggleListener listener) {
+                              boolean checked, Consumer<Boolean> listener) {
+        if (parent.getChildCount() > 0) parent.addView(makeDivider());
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -781,20 +701,7 @@ public class SettingsActivity extends AppCompatActivity {
 
         LinearLayout textCol = new LinearLayout(this);
         textCol.setOrientation(LinearLayout.VERTICAL);
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
-        t.setTextColor(colorOnSurface);
-        textCol.addView(t);
-        if (subtitle != null) {
-            TextView subView = new TextView(this);
-            subView.setText(subtitle);
-            subView.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
-            subView.setTextColor(colorOnSurfaceVariant);
-            LinearLayout.LayoutParams slp = Ui.matchWrap();
-            slp.topMargin = Ui.dp(this, 2);
-            textCol.addView(subView, slp);
-        }
+        addRowTexts(textCol, title, subtitle);
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         textLp.setMarginEnd(Ui.dp(this, 12));
@@ -803,22 +710,37 @@ public class SettingsActivity extends AppCompatActivity {
         MaterialSwitch sw = new MaterialSwitch(this);
         sw.setChecked(checked);
         sw.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            if (listener != null) listener.onToggled(isChecked);
+            if (listener != null) listener.accept(isChecked);
         });
         row.addView(sw, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        row.setClickable(true);
-        row.setFocusable(true);
-        row.setBackgroundResource(selectableBgResId);
-        row.setOnClickListener(v -> sw.toggle());
+        makeRowClickable(row, v -> sw.toggle());
         parent.addView(row, Ui.matchWrap());
     }
 
-    private MaterialButton filledButton(String text) {
-        MaterialButton b = new MaterialButton(this);
-        b.setText(text);
-        return b;
+    private TextView addRowTexts(LinearLayout container, String title, String subtitle) {
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
+        t.setTextColor(colorOnSurface);
+        container.addView(t);
+        if (subtitle == null) return null;
+        TextView subView = new TextView(this);
+        subView.setText(subtitle);
+        subView.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
+        subView.setTextColor(colorOnSurfaceVariant);
+        LinearLayout.LayoutParams slp = Ui.matchWrap();
+        slp.topMargin = Ui.dp(this, 2);
+        container.addView(subView, slp);
+        return subView;
+    }
+
+    private void makeRowClickable(View row, View.OnClickListener click) {
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setBackgroundResource(selectableBgResId);
+        row.setOnClickListener(click);
     }
 
     private LinearLayout.LayoutParams btnLp() {

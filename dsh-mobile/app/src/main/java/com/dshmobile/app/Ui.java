@@ -1,20 +1,45 @@
 package com.dshmobile.app;
 
+import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.color.MaterialColors;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
 
 /** DeepSeek 风格 UI 小组件工厂。颜色走资源（values-night 自动切深色）。 */
 public final class Ui {
 
     public static final int PRIMARY = Color.parseColor("#4D6BFE");
-    public static final int PRIMARY_SOFT = Color.parseColor("#EEF2FF");
+
+    /** 对话框单行输入组件集合（供 SettingsActivity / FileManagerActivity 复用）。 */
+    public static final class DialogInput {
+        public final FrameLayout container;
+        public final TextInputLayout layout;
+        public final TextInputEditText editText;
+
+        DialogInput(FrameLayout container, TextInputLayout layout, TextInputEditText editText) {
+            this.container = container;
+            this.layout = layout;
+            this.editText = editText;
+        }
+    }
 
     private Ui() {
     }
@@ -40,6 +65,16 @@ public final class Ui {
         return c.getColor(R.color.ds_border);
     }
 
+    public static int m3Color(Context ctx, int attr, int fallback) {
+        return MaterialColors.getColor(ctx, attr, fallback);
+    }
+
+    public static int selectableItemBackground(Context ctx) {
+        TypedValue out = new TypedValue();
+        ctx.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, out, true);
+        return out.resourceId;
+    }
+
     public static int dp(Context ctx, float v) {
         return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
     }
@@ -58,29 +93,11 @@ public final class Ui {
         return tv;
     }
 
-    public static TextView body(Context ctx, String text) {
-        TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextColor(text(ctx));
-        tv.setTextSize(15);
-        return tv;
-    }
-
     public static TextView hint(Context ctx, String text) {
         TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setTextColor(textSecondary(ctx));
         tv.setTextSize(13);
-        return tv;
-    }
-
-    public static TextView sectionHeader(Context ctx, String text) {
-        TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextColor(PRIMARY);
-        tv.setTextSize(13);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setLetterSpacing(0.05f);
         return tv;
     }
 
@@ -92,17 +109,6 @@ public final class Ui {
         b.setAllCaps(false);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setBackgroundResource(R.drawable.btn_primary);
-        b.setMinHeight(dp(ctx, 48));
-        return b;
-    }
-
-    public static Button outlineButton(Context ctx, String text) {
-        Button b = new Button(ctx);
-        b.setText(text);
-        b.setTextColor(PRIMARY);
-        b.setTextSize(15);
-        b.setAllCaps(false);
-        b.setBackgroundResource(R.drawable.btn_outline);
         b.setMinHeight(dp(ctx, 48));
         return b;
     }
@@ -125,28 +131,52 @@ public final class Ui {
         return g;
     }
 
-    public static View divider(Context ctx) {
-        View v = new View(ctx);
-        v.setBackgroundColor(border(ctx));
-        v.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 0.5f)));
-        return v;
+    public static MaterialToolbar toolbar(Context ctx, String title, int textColor, int bgColor) {
+        MaterialToolbar toolbar = new MaterialToolbar(ctx);
+        toolbar.setTitle(title);
+        toolbar.setTitleTextColor(textColor);
+        toolbar.setBackgroundColor(bgColor);
+        return toolbar;
+    }
+
+    public static MaterialCardView filledCard(Context ctx, int bgColor, int radiusPx) {
+        MaterialCardView card = new MaterialCardView(
+                ctx, null, com.google.android.material.R.attr.materialCardViewFilledStyle);
+        card.setRadius(radiusPx);
+        card.setCardElevation(0f);
+        card.setStrokeWidth(0);
+        card.setCardBackgroundColor(bgColor);
+        return card;
+    }
+
+    public static DialogInput dialogInput(Context ctx, String hint) {
+        TextInputLayout til = new TextInputLayout(
+                ctx, null, com.google.android.material.R.attr.textInputFilledStyle);
+        til.setHint(hint);
+        TextInputEditText et = new TextInputEditText(til.getContext());
+        et.setSingleLine(true);
+        til.addView(et, matchWrap());
+        FrameLayout box = new FrameLayout(ctx);
+        int h = dp(ctx, 24);
+        box.setPadding(h, dp(ctx, 8), h, 0);
+        box.addView(til, matchWrap());
+        return new DialogInput(box, til, et);
     }
 
     /** 显式同步最近任务卡片的标题与图标（缓解 HyperOS 等系统覆盖更新后的多任务缓存残留）。 */
     @SuppressWarnings("deprecation")
-    public static void applyTaskDescription(android.app.Activity activity) {
+    public static void applyTaskDescription(Activity activity) {
         String label = activity.getString(R.string.app_name);
-        android.app.ActivityManager.TaskDescription td;
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            td = new android.app.ActivityManager.TaskDescription.Builder()
+        ActivityManager.TaskDescription td;
+        if (Build.VERSION.SDK_INT >= 33) {
+            td = new ActivityManager.TaskDescription.Builder()
                     .setLabel(label)
                     .setIcon(R.mipmap.ic_launcher)
                     .build();
-        } else if (android.os.Build.VERSION.SDK_INT >= 28) {
-            td = new android.app.ActivityManager.TaskDescription(label, R.mipmap.ic_launcher);
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            td = new ActivityManager.TaskDescription(label, R.mipmap.ic_launcher);
         } else {
-            td = new android.app.ActivityManager.TaskDescription(label);
+            td = new ActivityManager.TaskDescription(label);
         }
         activity.setTaskDescription(td);
     }
@@ -160,11 +190,11 @@ public final class Ui {
         final int baseBottom = root.getPaddingBottom();
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             int l, t, r, b;
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets bars = insets.getInsets(
-                        android.view.WindowInsets.Type.systemBars()
-                                | android.view.WindowInsets.Type.displayCutout()
-                                | android.view.WindowInsets.Type.ime());
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout()
+                                | WindowInsets.Type.ime());
                 l = bars.left;
                 t = bars.top;
                 r = bars.right;

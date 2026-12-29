@@ -4,13 +4,12 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.method.ScrollingMovementMethod;
-import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -18,6 +17,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** 首启安装向导：DeepSeek 风格，下载/解压/安装进度与日志。 */
 public class SetupActivity extends Activity implements BootstrapInstaller.Listener {
@@ -159,10 +160,10 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
         installer = new BootstrapInstaller(this, new WeakListener(this));
         worker = new Thread(() -> {
             try {
-                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                if (Build.VERSION.SDK_INT >= 29) {
                     RootDetector.RootEnv env = RootDetector.detectFresh();
                     if (env.backend == RootDetector.Backend.PROOT && ShizukuBridge.needsPermission()) {
-                        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                        CountDownLatch latch = new CountDownLatch(1);
                         Runnable cb = latch::countDown;
                         ShizukuBridge.addPermissionCallback(cb);
                         handler.post(() -> {
@@ -172,7 +173,7 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
                         });
                         ShizukuBridge.requestPermission(2003);
                         try {
-                            latch.await(60L, java.util.concurrent.TimeUnit.SECONDS);
+                            latch.await(60L, TimeUnit.SECONDS);
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                             return;
@@ -183,7 +184,7 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
                     }
                     if (env.backend == RootDetector.Backend.PROOT) {
                         String msg = "Android 10+ 且 targetSdk=36 下需要授予 Root（chroot）或启动并授权 Shizuku（proot）";
-                        installer_fail(msg);
+                        failInstall(msg);
                         return;
                     }
                 }
@@ -195,7 +196,7 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
         worker.start();
     }
 
-    private void installer_fail(String msg) {
+    private void failInstall(String msg) {
         onLog("[ERROR] " + msg);
         onDone(false, msg);
     }

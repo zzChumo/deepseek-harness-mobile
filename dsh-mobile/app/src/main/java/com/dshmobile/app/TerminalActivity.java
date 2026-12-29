@@ -10,7 +10,6 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.color.DynamicColors;
-import com.google.android.material.color.MaterialColors;
 import com.google.android.material.divider.MaterialDivider;
 import com.google.android.material.textfield.TextInputEditText;
 
@@ -86,19 +85,19 @@ public class TerminalActivity extends AppCompatActivity {
     }
 
     private void resolveColors() {
-        colorSurface = MaterialColors.getColor(
+        colorSurface = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurface, Color.parseColor("#111318"));
-        colorSurfaceContainer = MaterialColors.getColor(
+        colorSurfaceContainer = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurfaceContainer, Color.parseColor("#1D2026"));
-        colorSurfaceContainerHigh = MaterialColors.getColor(
+        colorSurfaceContainerHigh = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurfaceContainerHigh, Color.parseColor("#282A2F"));
-        colorOnSurface = MaterialColors.getColor(
+        colorOnSurface = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurface, Color.parseColor("#E2E2E9"));
-        colorOnSurfaceVariant = MaterialColors.getColor(
+        colorOnSurfaceVariant = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurfaceVariant, Color.parseColor("#C4C6D0"));
-        colorOutlineVariant = MaterialColors.getColor(
+        colorOutlineVariant = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOutlineVariant, Color.parseColor("#44474F"));
-        colorPrimary = MaterialColors.getColor(
+        colorPrimary = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorPrimary, Color.parseColor("#AFC6FF"));
     }
 
@@ -185,12 +184,7 @@ public class TerminalActivity extends AppCompatActivity {
         final int barPillRadius = Ui.dp(this, 22);
         inputBar.setPadding(barPadH, barPadV, barPadH, barPadV);
 
-        MaterialCardView inputBox = new MaterialCardView(
-                this, null, com.google.android.material.R.attr.materialCardViewFilledStyle);
-        inputBox.setRadius(barPillRadius);
-        inputBox.setCardElevation(0f);
-        inputBox.setStrokeWidth(0);
-        inputBox.setCardBackgroundColor(colorSurfaceContainerHigh);
+        MaterialCardView inputBox = Ui.filledCard(this, colorSurfaceContainerHigh, barPillRadius);
 
         LinearLayout inputInner = new LinearLayout(this);
         inputInner.setOrientation(LinearLayout.HORIZONTAL);
@@ -229,26 +223,10 @@ public class TerminalActivity extends AppCompatActivity {
         input.setMinimumHeight(0);
         input.setMinHeight(0);
         input.setPadding(0, 0, 0, 0);
-        input.setOnKeyListener((v, keyCode, ev) -> {
-            if (ev == null || (keyCode != KeyEvent.KEYCODE_ENTER
-                    && keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER)) {
-                return false;
-            }
-            if (ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) {
-                send();
-            }
-            return true;
-        });
+        input.setOnKeyListener((v, keyCode, ev) -> handleEnterKeyEvent(keyCode, ev));
         input.setOnEditorActionListener((v, actionId, ev) -> {
             if (ev != null) {
-                int code = ev.getKeyCode();
-                if (code != KeyEvent.KEYCODE_ENTER && code != KeyEvent.KEYCODE_NUMPAD_ENTER) {
-                    return false;
-                }
-                if (ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) {
-                    send();
-                }
-                return true;
+                return handleEnterKeyEvent(ev.getKeyCode(), ev);
             }
             if (actionId == EditorInfo.IME_ACTION_SEND
                     || actionId == EditorInfo.IME_ACTION_DONE
@@ -274,23 +252,8 @@ public class TerminalActivity extends AppCompatActivity {
         iblp.gravity = Gravity.CENTER_VERTICAL;
         inputBar.addView(inputBox, iblp);
 
-        MaterialButton sendBtn = new MaterialButton(this);
-        sendBtn.setText("执行");
-        sendBtn.setTextSize(14);
-        sendBtn.setIncludeFontPadding(false);
-        if (Build.VERSION.SDK_INT >= 28) {
-            sendBtn.setFallbackLineSpacing(false);
-        }
-        sendBtn.setGravity(Gravity.CENTER);
-        sendBtn.setInsetTop(0);
-        sendBtn.setInsetBottom(0);
-        sendBtn.setMinimumHeight(0);
-        sendBtn.setMinHeight(0);
-        sendBtn.setMinWidth(0);
-        sendBtn.setMinimumWidth(0);
-        sendBtn.setPadding(Ui.dp(this, 18), 0, Ui.dp(this, 18), 0);
-        sendBtn.setCornerRadius(barPillRadius);
-        sendBtn.setOnClickListener(v -> send());
+        MaterialButton sendBtn = configureCompactButton(
+                new MaterialButton(this), "执行", 14, 18, barPillRadius, v -> send());
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, barItemHeight);
         slp.gravity = Gravity.CENTER_VERTICAL;
@@ -312,9 +275,16 @@ public class TerminalActivity extends AppCompatActivity {
     }
 
     private MaterialButton tonalAction(String text, int heightPx, View.OnClickListener click) {
-        MaterialButton btn = new MaterialButton(this, null, R.attr.harnessTonalButtonStyle);
+        return configureCompactButton(
+                new MaterialButton(this, null, R.attr.harnessTonalButtonStyle),
+                text, 13, 14, heightPx / 2, click);
+    }
+
+    private MaterialButton configureCompactButton(MaterialButton btn, String text, float textSizeSp,
+                                                  int hPadDp, int cornerRadiusPx,
+                                                  View.OnClickListener click) {
         btn.setText(text);
-        btn.setTextSize(13);
+        btn.setTextSize(textSizeSp);
         btn.setIncludeFontPadding(false);
         if (Build.VERSION.SDK_INT >= 28) {
             btn.setFallbackLineSpacing(false);
@@ -326,10 +296,22 @@ public class TerminalActivity extends AppCompatActivity {
         btn.setMinHeight(0);
         btn.setMinimumWidth(0);
         btn.setMinWidth(0);
-        btn.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
-        btn.setCornerRadius(heightPx / 2);
+        int padH = Ui.dp(this, hPadDp);
+        btn.setPadding(padH, 0, padH, 0);
+        btn.setCornerRadius(cornerRadiusPx);
         btn.setOnClickListener(click);
         return btn;
+    }
+
+    private boolean handleEnterKeyEvent(int keyCode, KeyEvent ev) {
+        if (ev == null || (keyCode != KeyEvent.KEYCODE_ENTER
+                && keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+            return false;
+        }
+        if (ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) {
+            send();
+        }
+        return true;
     }
 
     private void startShell() {
@@ -443,20 +425,19 @@ public class TerminalActivity extends AppCompatActivity {
 
     /** 命令发送后将焦点与光标保留在输入框内，保障连续 Shell 输入体验。 */
     private void retainInputFocus() {
+        focusInputAtEnd();
+        if (input != null) {
+            input.post(this::focusInputAtEnd);
+        }
+    }
+
+    private void focusInputAtEnd() {
         if (input == null || isFinishing() || isDestroyed()) return;
         if (!input.hasFocus()) {
             input.requestFocus();
         }
         Editable cur = input.getText();
         input.setSelection(cur == null ? 0 : cur.length());
-        input.post(() -> {
-            if (isFinishing() || isDestroyed() || input == null) return;
-            if (!input.hasFocus()) {
-                input.requestFocus();
-            }
-            Editable after = input.getText();
-            input.setSelection(after == null ? 0 : after.length());
-        });
     }
 
     @Override

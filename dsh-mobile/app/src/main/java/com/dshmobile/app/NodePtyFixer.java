@@ -6,6 +6,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.BiConsumer;
 
 /**
  * node-pty 原生模块（pty.node）自检与修复。
@@ -62,44 +63,44 @@ public final class NodePtyFixer {
      * @return 修复成功（全部候选目录均已有 pty.node）返回 true
      */
     public static boolean fix(Context ctx, File logFile) {
-        File rootfs = ProotRunner.rootfsDir(ctx);
-        for (String rel : brokenPtyDirs(rootfs)) {
-            attempt(ctx, rel, "--nodedir=/opt/node", logFile);
-        }
-        if (!needsFix(rootfs)) {
-            return true;
-        }
-        String distUrl = "--dist-url=" + Prefs.of(ctx).getNodeMirror();
-        for (String rel : brokenPtyDirs(rootfs)) {
-            attempt(ctx, rel, distUrl, logFile);
-        }
-        return !needsFix(rootfs);
+        return rebuildAll(ProotRunner.rootfsDir(ctx), Prefs.of(ctx).getNodeMirror(),
+                (rel, gypArgs) -> attempt(ctx, rel, gypArgs, logFile));
     }
 
     /** 在指定 bootstrap 目录（Shizuku UserService 沙箱）内通过本地 proot 重建 pty.node。 */
     static boolean fixForDir(File baseDir, String nodeMirror, String sdPath, File logFile) {
         File rootfs = new File(baseDir, "rootfs");
+        String mirror = (nodeMirror == null || nodeMirror.isEmpty())
+                ? Prefs.DEFAULT_NODE_MIRROR
+                : nodeMirror;
+        return rebuildAll(rootfs, mirror,
+                (rel, gypArgs) -> attemptForDir(baseDir, sdPath, rel, gypArgs, logFile));
+    }
+
+    private static boolean rebuildAll(File rootfs, String nodeMirror,
+                                      BiConsumer<String, String> runner) {
         for (String rel : brokenPtyDirs(rootfs)) {
-            attemptForDir(baseDir, sdPath, rel, "--nodedir=/opt/node", logFile);
+            runner.accept(rel, "--nodedir=/opt/node");
         }
         if (!needsFix(rootfs)) {
             return true;
         }
-        String mirror = (nodeMirror == null || nodeMirror.isEmpty())
-                ? Prefs.DEFAULT_NODE_MIRROR
-                : nodeMirror;
-        String distUrl = "--dist-url=" + mirror;
+        String distUrl = "--dist-url=" + nodeMirror;
         for (String rel : brokenPtyDirs(rootfs)) {
-            attemptForDir(baseDir, sdPath, rel, distUrl, logFile);
+            runner.accept(rel, distUrl);
         }
         return !needsFix(rootfs);
     }
 
+    private static List<String> buildRebuildCommand(String ptyRelDir, String gypArgs) {
+        return Arrays.asList("/bin/bash", "-c",
+                "cd /" + ptyRelDir + " && exec /opt/node/bin/node "
+                        + NODE_GYP + " rebuild " + gypArgs);
+    }
+
     private static void attempt(Context ctx, String ptyRelDir, String gypArgs, File logFile) {
         try {
-            Process p = ProotRunner.exec(ctx, Arrays.asList("/bin/bash", "-c",
-                    "cd /" + ptyRelDir + " && exec /opt/node/bin/node "
-                            + NODE_GYP + " rebuild " + gypArgs), logFile);
+            Process p = ProotRunner.exec(ctx, buildRebuildCommand(ptyRelDir, gypArgs), logFile);
             p.waitFor();
         } catch (Exception ignored) {
             // 失败由调用方通过 needsFix 复判
@@ -109,9 +110,7 @@ public final class NodePtyFixer {
     private static void attemptForDir(File baseDir, String sdPath, String ptyRelDir,
                                       String gypArgs, File logFile) {
         try {
-            List<String> inner = Arrays.asList("/bin/bash", "-c",
-                    "cd /" + ptyRelDir + " && exec /opt/node/bin/node "
-                            + NODE_GYP + " rebuild " + gypArgs);
+            List<String> inner = buildRebuildCommand(ptyRelDir, gypArgs);
             ProcessBuilder pb = new ProcessBuilder(
                     ProotRunner.buildProotCommandForDir(baseDir, sdPath, inner));
             ProotRunner.applyEnvForDir(baseDir, pb);

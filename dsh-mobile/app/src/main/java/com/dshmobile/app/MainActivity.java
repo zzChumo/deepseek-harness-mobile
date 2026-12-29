@@ -4,22 +4,37 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.color.DynamicColors;
-import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.progressindicator.CircularProgressIndicator;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.Drawable;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 /** 主界面：标准 Material 3 启动屏（Material You 动态取色），等待服务就绪后自动跳转 SettingsActivity。 */
 public class MainActivity extends AppCompatActivity {
@@ -66,15 +81,15 @@ public class MainActivity extends AppCompatActivity {
         // 权限适配：Android 12 及以下请求存储权限（/sdcard/dsh-shared 兜底映射）；
         // Android 13+（含 16）前台服务通知改为主动申请 POST_NOTIFICATIONS——
         // targetSdk 28 虽有系统兜底弹窗，但时机不可控，显式申请更可靠
-        java.util.List<String> perms = new java.util.ArrayList<>();
-        if (android.os.Build.VERSION.SDK_INT < 33) {
-            if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                perms.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        List<String> perms = new ArrayList<>();
+        if (Build.VERSION.SDK_INT < 33) {
+            if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
             }
-        } else if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            perms.add(android.Manifest.permission.POST_NOTIFICATIONS);
+        } else if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS);
         }
         if (!perms.isEmpty()) {
             requestPermissions(perms.toArray(new String[0]), 1);
@@ -91,23 +106,23 @@ public class MainActivity extends AppCompatActivity {
     /** 进入 App 时检查 GitHub Releases 最新版本，有新版本弹更新提示。静默失败。 */
     private void checkUpdate() {
         new Thread(() -> {
-            java.net.HttpURLConnection c = null;
+            HttpURLConnection c = null;
             try {
-                java.net.URL url = new java.net.URL(
+                URL url = new URL(
                         "https://api.github.com/repos/Ajwyunsx/deepseek-harness-mobile/releases/latest");
-                c = (java.net.HttpURLConnection) url.openConnection();
+                c = (HttpURLConnection) url.openConnection();
                 c.setConnectTimeout(6000);
                 c.setReadTimeout(6000);
                 c.setRequestProperty("Accept", "application/vnd.github+json");
                 c.setRequestProperty("User-Agent", "dsh-mobile/" + currentVersion());
-                java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream(2048);
-                try (java.io.InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream buf = new ByteArrayOutputStream(2048);
+                try (InputStream in = c.getInputStream()) {
                     byte[] chunk = new byte[4096];
                     int n;
                     while ((n = in.read(chunk)) != -1) buf.write(chunk, 0, n);
                 }
                 if (isFinishing() || isDestroyed()) return;
-                org.json.JSONObject j = new org.json.JSONObject(buf.toString("UTF-8"));
+                JSONObject j = new JSONObject(new String(buf.toByteArray(), StandardCharsets.UTF_8));
                 String tag = j.optString("tag_name", "");
                 String notes = j.optString("body", "");
                 handler.post(() -> maybeShowUpdate(tag, notes));
@@ -131,10 +146,10 @@ public class MainActivity extends AppCompatActivity {
                 .setPositiveButton("下载更新", (d, w) -> {
                     try {
                         // 固定名资产直链，浏览器下载后用户手动安装
-                        startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse("https://github.com/Ajwyunsx/deepseek-harness-mobile/releases/latest/download/dsh-mobile.apk")));
+                        startActivity(new Intent(Intent.ACTION_VIEW,
+                                Uri.parse("https://github.com/Ajwyunsx/deepseek-harness-mobile/releases/latest/download/dsh-mobile.apk")));
                     } catch (Exception e) {
-                        android.widget.Toast.makeText(this, "无法打开下载链接", android.widget.Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "无法打开下载链接", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -178,11 +193,11 @@ public class MainActivity extends AppCompatActivity {
     private FrameLayout buildSplash() {
         FrameLayout fl = new FrameLayout(this);
         Ui.applySystemBarInsets(fl);
-        int surfaceColor = MaterialColors.getColor(
+        int surfaceColor = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorSurface, Ui.bg(this));
-        int onSurfaceColor = MaterialColors.getColor(
+        int onSurfaceColor = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurface, Ui.text(this));
-        int onSurfaceVariantColor = MaterialColors.getColor(
+        int onSurfaceVariantColor = Ui.m3Color(
                 this, com.google.android.material.R.attr.colorOnSurfaceVariant, Ui.textSecondary(this));
         fl.setBackgroundColor(surfaceColor);
 
@@ -225,9 +240,7 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.topMargin = Ui.dp(this, 40);
 
-        MaterialButton settings = new MaterialButton(this);
-        settings.setText("设置");
-        settings.setOnClickListener(v -> {
+        addSplashButton(btns, "设置", 0, v -> {
             if (openedSettingsManually) return;
             openedSettingsManually = true;
             stopServerPolling();
@@ -237,28 +250,11 @@ public class MainActivity extends AppCompatActivity {
                 finish();
             }
         });
-        btns.addView(settings);
-
         // 启动失败时也能进终端排查容器
-        MaterialButton term = new MaterialButton(this);
-        term.setText("终端");
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.leftMargin = Ui.dp(this, 12);
-        term.setLayoutParams(tlp);
-        term.setOnClickListener(v ->
+        addSplashButton(btns, "终端", 12, v ->
                 startActivity(new Intent(this, TerminalActivity.class)));
-        btns.addView(term);
-
-        MaterialButton reinstall = new MaterialButton(this);
-        reinstall.setText("重新初始化");
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = Ui.dp(this, 12);
-        reinstall.setLayoutParams(rlp);
-        reinstall.setOnClickListener(v ->
+        addSplashButton(btns, "重新初始化", 12, v ->
                 startActivity(new Intent(this, SetupActivity.class)));
-        btns.addView(reinstall);
 
         box.addView(btns, blp);
 
@@ -267,6 +263,19 @@ public class MainActivity extends AppCompatActivity {
         flp.gravity = Gravity.CENTER;
         fl.addView(box, flp);
         return fl;
+    }
+
+    private void addSplashButton(LinearLayout parent, String text, int leftMarginDp,
+                                 View.OnClickListener click) {
+        MaterialButton btn = new MaterialButton(this);
+        btn.setText(text);
+        btn.setOnClickListener(click);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (leftMarginDp > 0) {
+            lp.leftMargin = Ui.dp(this, leftMarginDp);
+        }
+        parent.addView(btn, lp);
     }
 
     /** 启动时探测 su / sudo（优先 KernelSU）或 Shizuku，再拉起容器服务。 */
@@ -293,7 +302,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void launchDetectedBackend(final RootDetector.RootEnv env) {
-        if (env.backend == RootDetector.Backend.PROOT && android.os.Build.VERSION.SDK_INT >= 29) {
+        if (env.backend == RootDetector.Backend.PROOT && Build.VERSION.SDK_INT >= 29) {
             if (openedSettingsManually) {
                 finish();
                 return;
