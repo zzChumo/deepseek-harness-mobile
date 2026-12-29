@@ -1,6 +1,7 @@
 package com.dshmobile.app;
 
 import android.content.Context;
+import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
@@ -405,6 +406,37 @@ public final class ChrootRunner {
         return cmd;
     }
 
+    /**
+     * 生成安全读取 /proc/&lt;pid&gt;/cmdline 的 shell 片段。
+     * 优先使用 Android mksh 的 read -r -d ''（零 fork）；不支持时回退到
+     * busybox tr，最后回退到 cat|tr，避免把 /proc 文件直接重定向给宿主 Toybox tr。
+     */
+    private static String buildReadCmdlineHelper(RootDetector.RootEnv env) {
+        String bb = env != null && env.busyboxPath != null ? env.busyboxPath : "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("BB=").append(shQuote(bb)).append('\n');
+        sb.append("USE_READ_NUL=0\n");
+        sb.append("if (printf 'a\\0b\\0' | { IFS= read -r -d '' _a && IFS= read -r -d '' _b && [ \"$_a\" = \"a\" ] && [ \"$_b\" = \"b\" ]; }) 2>/dev/null; then\n");
+        sb.append("  USE_READ_NUL=1\n");
+        sb.append("fi\n");
+        sb.append("read_cmdline() {\n");
+        sb.append("  CMD=\"\"\n");
+        sb.append("  if [ \"$USE_READ_NUL\" = \"1\" ]; then\n");
+        sb.append("    _arg=\"\"\n");
+        sb.append("    while IFS= read -r -d '' _arg; do\n");
+        sb.append("      CMD=\"${CMD:+$CMD }$_arg\"\n");
+        sb.append("      _arg=\"\"\n");
+        sb.append("    done 2>/dev/null < \"$1\"\n");
+        sb.append("    [ -n \"$_arg\" ] && CMD=\"${CMD:+$CMD }$_arg\"\n");
+        sb.append("  elif [ -n \"$BB\" ] && [ -x \"$BB\" ]; then\n");
+        sb.append("    CMD=$(cat \"$1\" 2>/dev/null | \"$BB\" tr '\\0' ' ' 2>/dev/null)\n");
+        sb.append("  else\n");
+        sb.append("    CMD=$(cat \"$1\" 2>/dev/null | tr '\\0' ' ' 2>/dev/null)\n");
+        sb.append("  fi\n");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
     public static Process exec(Context ctx, RootDetector.RootEnv env,
                                List<String> inner, File logFile, File pidFile) throws IOException {
         ProcessBuilder pb = new ProcessBuilder(buildCommand(ctx, env, inner, pidFile));
@@ -435,6 +467,7 @@ public final class ChrootRunner {
             p = pb.start();
             boolean done = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
             if (!done) {
+                Log.w("ChrootRunner", "runRootShell timed out after " + timeoutMs + "ms");
                 p.destroyForcibly();
                 return false;
             }
@@ -451,7 +484,7 @@ public final class ChrootRunner {
     /**
      * 按 pidfile 终止 chroot 内的容器进程及其后代（防止停止或强杀 App 后 root/dsh
      * 守护进程成为孤儿继续占端口）。先校验 /proc/&lt;pid&gt;/root 与本容器 rootfs 一致，
-     * 防止重启后 PID 复用误杀无关宿主进程。纯 POSIX sh 实现，不依赖 awk。
+     * 防止重启后 PID 复用误杀无关宿主进程。cmdline 读取使用统一 helper，不依赖 awk。
      */
     public static void killByPidFile(Context ctx, RootDetector.RootEnv env, File pidFile) {
         killByPidFile(ctx, env, pidFile, null);
@@ -472,6 +505,7 @@ public final class ChrootRunner {
         String rootPath = shQuote(ProotRunner.rootfsDir(ctx).getAbsolutePath());
         StringBuilder script = new StringBuilder();
         script.append("R=").append(rootPath).append("\n")
+                .append(buildReadCmdlineHelper(env))
                 .append("collect_tree() {\n")
                 .append("  QUEUE=\"$1\"\n")
                 .append("  FOUND=\"\"\n")
@@ -533,7 +567,7 @@ public final class ChrootRunner {
             script.append("for d in /proc/[0-9]*; do\n")
                     .append("  [ -r \"$d/cmdline\" ] || continue\n")
                     .append("  [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n")
-                    .append("  CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n")
+                    .append("  read_cmdline \"$d/cmdline\"\n")
                     .append("  case \"$CMD\" in\n");
             if (matchWebOrphan) {
                 script.append("    *\"dsh web --host 127.0.0.1\"*)\n")
@@ -561,10 +595,11 @@ public final class ChrootRunner {
         if (env == null || !env.isChroot()) return;
         String rootPath = shQuote(ProotRunner.rootfsDir(ctx).getAbsolutePath());
         String script = "R=" + rootPath + "\n"
+                + buildReadCmdlineHelper(env)
                 + "for d in /proc/[0-9]*; do\n"
                 + "  ROOT=$(readlink \"$d/root\" 2>/dev/null)\n"
                 + "  [ \"$ROOT\" = \"$R\" ] || continue\n"
-                + "  CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n"
+                + "  read_cmdline \"$d/cmdline\"\n"
                 + "  case \"$CMD\" in\n"
                 + "    *apt-get*|*/dpkg*|*unattended-upgrade*)\n"
                 + "      kill -KILL \"${d#/proc/}\" 2>/dev/null || true\n"
@@ -873,6 +908,8 @@ public final class ChrootRunner {
      *   <li>将宿主 App 与受管服务进程写入高保护 {@code oom_score_adj}，脱离 LMKD 后台查杀区间；</li>
      *   <li>尝试迁出 {@code /apps} 与受限后台 cgroup，防止退后台后被冻结或降频；</li>
      *   <li>放宽 Android Phantom Process Killer 限制（幂等）。</li>
+     *   <li>稳态优先按 dsh-web.pid / dsh-sshd.pid 精确加固；仅 pidfile 缺失/失效时
+     *       才回退扫描 /proc，避免每 120s 全量扫描。</li>
      * </ul>
      */
     public static void boostServiceProcessTree(Context ctx, RootDetector.RootEnv env, int appPid) {
@@ -884,6 +921,7 @@ public final class ChrootRunner {
         String qSshdPid = shQuote(sshdPidFile != null ? sshdPidFile.getAbsolutePath() : "");
         String script = "R=" + rootPath + "\n"
                 + "APP_PID=" + appPid + "\n"
+                + buildReadCmdlineHelper(env)
                 + "boost_pid() {\n"
                 + "  P=\"$1\"; ADJ=\"$2\"; NICE_V=\"$3\"\n"
                 + "  [ -n \"$P\" ] && [ \"$P\" -gt 1 ] 2>/dev/null && [ -d \"/proc/$P\" ] || return 0\n"
@@ -898,24 +936,58 @@ public final class ChrootRunner {
                 + "  done\n"
                 + "}\n"
                 + "boost_pid \"$APP_PID\" '" + APP_OOM_SCORE_ADJ + "' '-2'\n"
-                + "for pf in " + qWebPid + " " + qSshdPid + "; do\n"
-                + "  if [ -n \"$pf\" ] && [ -f \"$pf\" ]; then\n"
-                + "    PID=$(cat \"$pf\" 2>/dev/null)\n"
-                + "    if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null && [ \"$(readlink \"/proc/$PID/root\" 2>/dev/null || true)\" = \"$R\" ]; then\n"
-                + "      boost_pid \"$PID\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
-                + "    fi\n"
+                + "WEB_OK=0\n"
+                + "SSHD_OK=0\n"
+                + "if [ ! -x \"$R/usr/sbin/sshd\" ]; then\n"
+                + "  SSHD_OK=1\n"
+                + "fi\n"
+                + "if [ -n " + qWebPid + " ] && [ -f " + qWebPid + " ]; then\n"
+                + "  PID=$(cat " + qWebPid + " 2>/dev/null)\n"
+                + "  if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null && [ \"$(readlink \"/proc/$PID/root\" 2>/dev/null || true)\" = \"$R\" ]; then\n"
+                + "    read_cmdline \"/proc/$PID/cmdline\"\n"
+                + "    case \"$CMD\" in\n"
+                + "      *\"dsh web --host 127.0.0.1\"*)\n"
+                + "        boost_pid \"$PID\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
+                + "        WEB_OK=1\n"
+                + "        ;;\n"
+                + "    esac\n"
                 + "  fi\n"
-                + "done\n"
-                + "for d in /proc/[0-9]*; do\n"
-                + "  [ -r \"$d/cmdline\" ] || continue\n"
-                + "  [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n"
-                + "  CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n"
-                + "  case \"$CMD\" in\n"
-                + "    *\"dsh web --host 127.0.0.1\"*|*\"/sshd\"*\"-o ListenAddress=127.0.0.1:\"*)\n"
-                + "      boost_pid \"${d#/proc/}\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
-                + "      ;;\n"
-                + "  esac\n"
-                + "done\n"
+                + "fi\n"
+                + "if [ \"$SSHD_OK\" = \"0\" ] && [ -n " + qSshdPid + " ] && [ -f " + qSshdPid + " ]; then\n"
+                + "  PID=$(cat " + qSshdPid + " 2>/dev/null)\n"
+                + "  if [ -n \"$PID\" ] && [ \"$PID\" -gt 1 ] 2>/dev/null && [ \"$(readlink \"/proc/$PID/root\" 2>/dev/null || true)\" = \"$R\" ]; then\n"
+                + "    read_cmdline \"/proc/$PID/cmdline\"\n"
+                + "    case \"$CMD\" in\n"
+                + "      *\"/sshd\"*\"-o ListenAddress=127.0.0.1:\"*)\n"
+                + "        boost_pid \"$PID\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
+                + "        SSHD_OK=1\n"
+                + "        ;;\n"
+                + "    esac\n"
+                + "  fi\n"
+                + "fi\n"
+                + "if [ \"$WEB_OK\" = \"0\" ] || [ \"$SSHD_OK\" = \"0\" ]; then\n"
+                + "  for d in /proc/[0-9]*; do\n"
+                + "    [ -r \"$d/cmdline\" ] || continue\n"
+                + "    [ \"$(readlink \"$d/root\" 2>/dev/null)\" = \"$R\" ] || continue\n"
+                + "    read_cmdline \"$d/cmdline\"\n"
+                + "    if [ \"$WEB_OK\" = \"0\" ]; then\n"
+                + "      case \"$CMD\" in\n"
+                + "        *\"dsh web --host 127.0.0.1\"*)\n"
+                + "          boost_pid \"${d#/proc/}\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
+                + "          WEB_OK=1\n"
+                + "          ;;\n"
+                + "      esac\n"
+                + "    fi\n"
+                + "    if [ \"$SSHD_OK\" = \"0\" ]; then\n"
+                + "      case \"$CMD\" in\n"
+                + "        *\"/sshd\"*\"-o ListenAddress=127.0.0.1:\"*)\n"
+                + "          boost_pid \"${d#/proc/}\" '" + SERVICE_OOM_SCORE_ADJ + "' '-5'\n"
+                + "          SSHD_OK=1\n"
+                + "          ;;\n"
+                + "      esac\n"
+                + "    fi\n"
+                + "  done\n"
+                + "fi\n"
                 + "if command -v device_config >/dev/null 2>&1; then\n"
                 + "  CUR_PH=$(device_config get activity_manager max_phantom_processes 2>/dev/null || true)\n"
                 + "  if [ \"$CUR_PH\" != \"2147483647\" ]; then\n"
@@ -924,7 +996,10 @@ public final class ChrootRunner {
                 + "  fi\n"
                 + "fi\n"
                 + "if command -v settings >/dev/null 2>&1; then\n"
-                + "  settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1 || true\n"
+                + "  CUR_MON=$(settings get global settings_enable_monitor_phantom_procs 2>/dev/null || true)\n"
+                + "  if [ \"$CUR_MON\" != \"false\" ] && [ \"$CUR_MON\" != \"0\" ]; then\n"
+                + "    settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1 || true\n"
+                + "  fi\n"
                 + "fi\n";
         runRootShell(env, script, 5000L);
     }
