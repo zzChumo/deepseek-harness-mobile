@@ -3,11 +3,20 @@
 All notable downstream changes to Harness (`dsh-mobile`) are documented here.
 Generated automatically from Conventional Commits.
 
-## [Unreleased]
+## [1.0.49-Alpha] - 2026-12-29
 
 ### Bug Fixes
 
+- **mobile**: Avoid Toybox tr spin loop on /proc cmdline reads and reduce steady-state scans ([`14318f7e`](https://github.com/zzChumo/deepseek-harness-mobile/commit/14318f7e5aab4b9381966c58e850352075cefa1c))
 - **mobile**: Lower watchdog startup grace and note VPN startup caveat in settings ([`0562617f`](https://github.com/zzChumo/deepseek-harness-mobile/commit/0562617f55659305a9fdbea3a1c67512a43666ad))
+
+### Refactoring
+
+- **mobile**: Deduplicate UI helpers and simplify service and activity logic ([`3e1a9692`](https://github.com/zzChumo/deepseek-harness-mobile/commit/3e1a96920ebd66a1860d3305398e83f016f83290))
+
+### Miscellaneous
+
+- **mobile**: Bump version to 1.0.49-Alpha (10490) ([`4f08babb`](https://github.com/zzChumo/deepseek-harness-mobile/commit/4f08babbaabbb9b764e5e05817decff21dc8ba22))
 
 ## [1.0.48-Beta-1] - 2026-12-27
 
